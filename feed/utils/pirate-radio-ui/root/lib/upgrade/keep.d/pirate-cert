@@ -1,0 +1,2 @@
+# The certificate for the router's HTTPS pages (pirate-cert), kept across firmware upgrades
+/etc/pirate-cert/

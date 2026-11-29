@@ -7,6 +7,14 @@
 (function () {
 	"use strict";
 
+	// Not under the name Mayhem Mobile is opened by (mayhem.lan, mayhem.<domain>): cookies are
+	// scoped by host name, not by port, so a sign-in here would be readable by the app's scripts.
+	// Straight on to the app, before anything is loaded or any cookie set.
+	if (/^mayhem\./i.test(location.hostname)) {
+		location.replace("https://" + location.hostname + ":8443/mayhem-mobile/");
+		return;
+	}
+
 	var UBUS = "/ubus";
 	// rpcd's unauthenticated session: 32 zeros, no dashes. A UUID-style id is an
 	// unknown session to uhttpd, so every call (login included) is denied.
@@ -29,7 +37,9 @@
 		"pirate.phone": ["status"],
 		"pirate.flipper": ["status", "info", "screen"],
 		"pirate.portapack": ["status", "info", "screen"],
-		"pirate.meshcore": ["public"]
+		"pirate.meshcore": ["public"],
+		"pirate.mayhem": ["status"],
+		"pirate.cert": ["status"]
 	};
 	var demoSignedIn = !/[?&]guest=1/.test(location.search);
 	// Signed in with the root password, or a visitor
@@ -515,6 +525,44 @@
 	var DEMO_FW = { staged: false, size: 0, verified: false };
 	var DEMO_DP = { enabled: true, service: "ppp", dial_tone: true, dcnow: true, dmz: false };
 	var DEMO_DCNOW = { name: "Unnamed_2bec1b", id: "2bec1b43c9a2c523e3bcbeac146109088a0643419e1b39837057632447d93082", as_pi: false };
+	// Mayhem Mobile's copy: one is there, and an update (asked for from the page) runs for a few seconds
+	var DEMO_MM = { runFrom: 0, last: { at: Math.round(Date.now() / 1000) - 5400, result: "current", message: "the copy is the site's latest (5cd25e9)" } };
+	function demoMayhem() {
+		var now = Date.now(), run = DEMO_MM.runFrom && now - DEMO_MM.runFrom < 6000;
+		var s = { card: true, running: !!run,
+			copy: { version: "0.9.83", commit: "5cd25e9", built_at: "2026-11-29T19:16:42Z",
+				saved_at: Math.round(now / 1000) - 86400 * 2, files: 32, bytes: 8230412, verified: true, verify_message: "",
+				served: !/[?&]smb=open/.test(location.search), not_served_reason: /[?&]smb=open/.test(location.search) ? "card_shared_open" : undefined },
+			card_shared_open: /[?&]smb=open/.test(location.search),
+			last: DEMO_MM.last, served: { port: 8443, path: "/mayhem-mobile/" } };
+		if (run) s.progress = { done: Math.floor((now - DEMO_MM.runFrom) / 6000 * 32), total: 32 };
+		else if (DEMO_MM.runFrom) {
+			DEMO_MM.runFrom = 0;
+			DEMO_MM.last = { at: Math.round(now / 1000), result: "current", message: "the copy is the site's latest (5cd25e9)" };
+			s.last = DEMO_MM.last;
+		}
+		return s;
+	}
+
+	// The certificate: a Let's Encrypt one for a domain (as the demo opens), or the router's own
+	// (open it with &cert=self); setting a domain gets one in a few seconds
+	var DEMO_CERT = { domain: "example.com", le: !/[?&]cert=self/.test(location.search), tokenSet: true, runFrom: 0, last: null };
+	if (!DEMO_CERT.le) { DEMO_CERT.domain = ""; DEMO_CERT.tokenSet = false; }
+	else DEMO_CERT.last = { at: Math.round(Date.now() / 1000) - 3 * 86400, result: "current", message: "the certificate for mayhem.example.com is current", staging: false };
+	function demoCert() {
+		var now = Date.now(), c = DEMO_CERT, run = c.runFrom && now - c.runFrom < 5000;
+		if (c.runFrom && !run) {
+			c.runFrom = 0; c.le = true;
+			c.last = { at: Math.round(now / 1000), result: "issued", message: "installed the certificate for mayhem." + c.domain, staging: false };
+		}
+		var host = "mayhem." + (c.domain || "lan");
+		return { present: true, domain: c.domain, mayhem_host: host, dns_ok: true, provider: "cloudflare", token_set: c.tokenSet,
+			zone_set: c.tokenSet, account: !!c.last, running: !!run, kind: c.le ? "letsencrypt" : "self-signed",
+			names: [host],
+			issuer: c.le ? "Let's Encrypt" : "pirateradio", not_after: c.le ? "2027-02-20T12:00:00Z" : "2028-12-01T12:00:00Z",
+			days_left: c.le ? 83 : 735, trusted: c.le && !!c.domain, last: c.last };
+	}
+
 	function demoDreampi() {
 		var s = { installed: true, local_ip: "192.168.169.1", dreamcast_ip: "192.168.169.2", wan_ip: "192.168.1.185",
 			modems: [{ device: "/dev/ttyACM0", id: "0572:1340", name: "Conexant USB modem (Dell NW147, Lenovo RD02-D400, TRENDnet TFM-561U)" }],
@@ -1306,6 +1354,31 @@
 		},
 		"pirate.firmware:clear": function () {
 			DEMO_FW.staged = false; DEMO_FW.size = 0; DEMO_FW.verified = false;
+			return { ok: true };
+		},
+		"pirate.mayhem:status": demoMayhem,
+		"pirate.mayhem:update": function () {
+			if (DEMO_MM.runFrom) return { error: "an update is running already" };
+			DEMO_MM.runFrom = Date.now();
+			return { started: true };
+		},
+		"pirate.cert:status": demoCert,
+		"pirate.cert:set": function (p) {
+			var d = String(p.domain || "").toLowerCase();
+			if (!/^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*$/.test(d)) return { error: "enter a domain name such as example.com" };
+			if (!p.token && !DEMO_CERT.tokenSet) return { error: "enter the Cloudflare API token" };
+			if (d !== DEMO_CERT.domain) DEMO_CERT.le = false;
+			DEMO_CERT.domain = d; DEMO_CERT.tokenSet = true;
+			return { ok: true, domain: d };
+		},
+		"pirate.cert:issue": function (p) {
+			if (!p.accept_terms) return { error: "Getting a certificate accepts Let's Encrypt's Subscriber Agreement: it must be accepted first" };
+			if (DEMO_CERT.runFrom) return { error: "a certificate is being got already" };
+			DEMO_CERT.runFrom = Date.now();
+			return { started: true };
+		},
+		"pirate.cert:clear": function () {
+			DEMO_CERT.domain = ""; DEMO_CERT.le = false; DEMO_CERT.tokenSet = false; DEMO_CERT.last = null;
 			return { ok: true };
 		},
 		"pirate.dreampi:status": demoDreampi,
@@ -5997,6 +6070,290 @@
 		}).catch(function () {});
 	}
 
+	/* ---------- Mayhem Mobile (a copy of its web app, kept on the microSD card) ---------- */
+
+	// What a check came to: the badge's words and colour
+	var MM_RESULTS = {
+		current: ["up to date", "sec-ok"],
+		updated: ["updated", "sec-ok"],
+		failed: ["failed", "sec-open"],
+		offline: ["no internet", "sec-warn"],
+		nocard: ["no card", "sec-warn"]
+	};
+
+	function renderMayhem() {
+		clear(VIEW);
+		VIEW.appendChild(viewHead("Mayhem Mobile", "PortaPack Mayhem's receivers in the browser, from a copy kept on this router"));
+
+		var openPanel = panel("Mayhem Mobile");
+		openPanel.appendChild(el("p", { class: "descr", text:
+			"PortaPack Mayhem's receivers, in the browser. The HackRF, PortaPack or RTL-SDR plugs into the phone or computer you " +
+			"open it on, not into this router. It needs Chrome or Edge (WebUSB), and does not run on an iPhone or iPad. " +
+			"The router keeps its own copy, so it works with no internet." }));
+		var openWrap = el("div", { class: "toolbar" }, el("span", { class: "muted", text: "Loading…" }));
+		var openNote = el("p", { class: "descr", hidden: "" });
+		openPanel.appendChild(openWrap);
+		openPanel.appendChild(openNote);
+
+		var copyPanel = panel("The copy on this router");
+		copyPanel.style.marginTop = "14px";
+		var copyWrap = el("div", {}, loadingEl());
+		copyPanel.appendChild(copyWrap);
+
+		var updPanel = panel("Updates");
+		updPanel.style.marginTop = "14px";
+		updPanel.appendChild(el("p", { class: "descr", text:
+			"The router looks for a new version when it comes online and every 6 hours. A new version is downloaded in full before " +
+			"it replaces the copy, so a poor connection never leaves it half done." }));
+		var lastWrap = el("div", { class: "toolbar" });
+		var checkBtn = btn("Check now", { onclick: checkNow });
+		checkBtn.disabled = true;
+		var checkStatus = el("span", { class: "status" });
+		updPanel.appendChild(lastWrap);
+		updPanel.appendChild(el("div", { class: "toolbar" }, checkBtn, checkStatus));
+
+		// The certificate: the router's own, or a Let's Encrypt one for a domain
+		var certPanel = panel("HTTPS certificate");
+		certPanel.style.marginTop = "14px";
+		var certLine = el("div", { class: "toolbar" });
+		var certText = el("p", { class: "descr" });
+		var certRun = el("div", { class: "toolbar" });
+		certPanel.appendChild(certLine);
+		certPanel.appendChild(certText);
+		certPanel.appendChild(certRun);
+		var domIn = el("input", { class: "inp", type: "text", placeholder: "example.com", autocomplete: "off", spellcheck: "false" });
+		var tokIn = el("input", { class: "inp", type: "password", autocomplete: "new-password", placeholder: "Cloudflare API token" });
+		var zoneIn = el("input", { class: "inp", type: "text", placeholder: "optional: found by itself if left empty", autocomplete: "off", spellcheck: "false" });
+		var getBtn = btn("Save and get certificate", { primary: true, onclick: getCert });
+		var renewBtn = btn("Renew now", { onclick: renewCert });
+		var rmBtn = btn("Remove", { cls: "reset", onclick: removeCert });
+		var certStatus = el("span", { class: "status" });
+		if (signedIn()) {
+			certPanel.appendChild(el("div", { class: "form" },
+				el("label", {}, el("span", { class: "lbl", text: "Domain" }), domIn),
+				el("label", {}, el("span", { class: "lbl", text: "Cloudflare API token" }), tokIn),
+				el("label", {}, el("span", { class: "lbl", text: "Zone ID" }), zoneIn)));
+			certPanel.appendChild(el("p", { class: "descr", text:
+				"The domain's DNS must be on Cloudflare. The certificate is for mayhem.<domain>, the app's own name, apart from the " +
+				"router's pages; the router's own DNS answers both names. Make the token in Cloudflare: My Profile, API Tokens, Create " +
+				"Token, the \"Edit zone DNS\" template, for this domain's zone. Add Zone, Zone, Read to it, or enter the Zone ID (on the " +
+				"domain's Overview page). The token is kept on the router, readable by root only, and is not shown again. It reaches " +
+				"the router over this page's plain http, as the password does: enter it on the router's own network." }));
+			certPanel.appendChild(el("p", { class: "descr" },
+				"Getting a certificate registers this router with Let's Encrypt, with no email address, and accepts its ",
+				el("a", { href: "https://letsencrypt.org/repository/", target: "_blank", rel: "noopener", text: "Subscriber Agreement" }), "."));
+			certPanel.appendChild(el("div", { class: "toolbar" }, getBtn, renewBtn, rmBtn, certStatus));
+		} else {
+			certPanel.appendChild(el("div", { class: "toolbar" }, btn("Sign in", { onclick: askSignIn }),
+				el("span", { class: "status", text: "Setting a domain needs the router's password." })));
+		}
+		certPanel.appendChild(el("p", { class: "descr", text:
+			"On the router's own network the router answers the domain itself, so the app opens with no internet. A phone that uses " +
+			"its own DNS (Android's Private DNS set to a provider) won't find the router by that name: leave it on Automatic." }));
+
+		VIEW.appendChild(openPanel); VIEW.appendChild(copyPanel); VIEW.appendChild(updPanel); VIEW.appendChild(certPanel);
+
+		var gone = false, timer = null, fastUntil = 0, running = false, filled = false, gen = 0;
+		LEAVE = function () { gone = true; if (timer) clearTimeout(timer); };
+
+		function when(t) {
+			var d = new Date(t);
+			return isNaN(d.getTime()) ? "" : d.toLocaleString();
+		}
+		function drawOpen(s, c) {
+			var served = s.served || {};
+			// Always the app's own name (mayhem.lan, or mayhem.<domain>), never the one this page is
+			// opened under: cookies are scoped by host name, not by port, so the app's scripts would
+			// otherwise be able to read this page's sign-in
+			var host = (c && c.mayhem_host) || "mayhem.lan";
+			openNote.hidden = !(c && c.dns_ok === false);
+			openNote.textContent = "The router's own DNS does not answer " + host + ", so a browser can't find it by that name. " +
+				"That is so when this router's DHCP is off for its network, or another DHCP server answers there. Add a DNS entry " +
+				"for " + host + " that points at this router, in the DNS your devices use, or turn this router's DHCP on.";
+			var url = "https://" + host + ":" + (served.port || 8443) + (served.path || "/mayhem-mobile/");
+			var why = !s.card ? "There is no microSD card in the router to keep it on." :
+				!s.copy ? "The router has no copy yet: choose Check now, below." :
+				s.copy.served === false && s.copy.not_served_reason === "card_shared_open" ?
+					"The card is shared with no share password: set one on the Drives page, or turn off sharing the card." :
+				s.copy.served === false ? "The copy is not served until it matches the router's record of it (below)." : "";
+			clear(openWrap);
+			if (why) {
+				var off = btn("Open Mayhem Mobile", { primary: true });
+				off.disabled = true;
+				openWrap.appendChild(off);
+				openWrap.appendChild(el("span", { class: "status", text: why }));
+			} else {
+				openWrap.appendChild(el("a", { class: "btn primary", href: url, target: "_blank", rel: "noopener", text: "Open Mayhem Mobile" }));
+				openWrap.appendChild(el("span", { class: "status", text: url.replace(/^https:\/\//, "") }));
+			}
+		}
+		function drawCopy(s) {
+			clear(copyWrap);
+			// The card is shared with nobody's password: its files, the app's too, can be written from the network
+			if (s.card && s.card_shared_open) copyWrap.appendChild(alertEl("warn",
+				"The microSD card is shared over SMB with no share password, so anyone on the router's network could change " +
+				"the app's files, which are served as they are on the card. The app is not served until you set a share password " +
+				"on the Drives page, or turn off sharing the card."));
+			if (!s.card) {
+				copyWrap.appendChild(alertEl("warn", "No microSD card is mounted. The copy is kept on the card; put one in (exFAT, named PIRATERADIO) and check again."));
+				return;
+			}
+			var c = s.copy;
+			if (!c) {
+				copyWrap.appendChild(el("div", { class: "muted", text: s.running ? "Downloading the first copy…" : "No copy yet." }));
+				return;
+			}
+			copyWrap.appendChild(kvEl([
+				["Version", (c.version || "?") + (c.commit ? " (" + c.commit + ")" : "")],
+				["Built", when(c.built_at)],
+				["Saved on the router", c.saved_at ? when(c.saved_at * 1000) + " (" + ago(new Date(c.saved_at * 1000).toISOString()) + ")" : ""],
+				["Size", size(c.bytes) + " in " + c.files + " files"],
+				["Kept", "on the microSD card"]
+			]));
+			// A copy that does not match the list the router keeps of it is not served, and is fetched again
+			if (c.verified === false && c.not_served_reason !== "card_shared_open") copyWrap.appendChild(alertEl("warn", "The copy is not being served. " +
+				(c.verify_message || "It has not been checked yet.")));
+		}
+		function drawUpdates(s) {
+			var l = s.last, p = s.progress;
+			clear(lastWrap);
+			if (s.running) {
+				lastWrap.appendChild(badge("updating", "sec-warn"));
+				lastWrap.appendChild(el("span", { class: "status", text: p && p.total ?
+					"Downloading " + p.done + " of " + p.total + " files…" : "Starting…" }));
+			} else if (l) {
+				var r = MM_RESULTS[l.result] || [l.result, ""];
+				lastWrap.appendChild(badge(r[0], r[1]));
+				lastWrap.appendChild(el("span", { class: "status", text: "Last checked " + ago(new Date(l.at * 1000).toISOString()) +
+					(l.message ? ": " + l.message : "") }));
+			} else {
+				lastWrap.appendChild(el("span", { class: "muted", text: s.card ? "Not checked yet." : "" }));
+			}
+			checkBtn.disabled = !s.card || s.running;
+		}
+		function drawCert(c) {
+			clear(certLine); clear(certRun);
+			if (!c) {
+				certText.textContent = "The certificate's service isn't on this router.";
+				return;
+			}
+			if (c.trusted) {
+				certLine.appendChild(badge("trusted", "sec-ok"));
+				certLine.appendChild(el("span", { class: "status", text: "Trusted certificate for " + c.mayhem_host + " from " +
+					(c.issuer || "Let's Encrypt") + ", until " + when(c.not_after).replace(/,.*$/, "") + "." }));
+				certText.textContent = "It renews by itself while the router is online.";
+			} else {
+				certLine.appendChild(badge("self-signed", "sec-warn"));
+				certLine.appendChild(el("span", { class: "status", text: c.domain ? "Not yet a trusted certificate for " + c.mayhem_host + "." :
+					"The router's own certificate, for " + (c.mayhem_host || "mayhem.lan") + "." }));
+				certText.textContent = "Browsers warn the first time (choose Advanced, then Proceed) and don't keep their own copy of the app. " +
+					"Set a domain to get a certificate they trust.";
+			}
+			var l = c.last;
+			if (c.running) {
+				certRun.appendChild(badge("working", "sec-warn"));
+				certRun.appendChild(el("span", { class: "status", text: "Getting the certificate: it takes a minute or two…" }));
+			} else if (l) {
+				certRun.appendChild(badge(l.result === "failed" ? "failed" : l.result === "issued" ? "issued" : "current",
+					l.result === "failed" ? "sec-open" : "sec-ok"));
+				certRun.appendChild(el("span", { class: "status", text: ago(new Date(l.at * 1000).toISOString()) +
+					(l.staging ? " (Let's Encrypt's test server)" : "") + ": " + (l.message || "") }));
+			}
+			// The form follows the saved domain until it is typed in
+			if (!filled && !domIn.value) domIn.value = c.domain || "";
+			filled = true;
+			tokIn.placeholder = c.token_set ? "a token is saved: leave empty to keep it" : "Cloudflare API token";
+			getBtn.disabled = !!c.running;
+			renewBtn.disabled = !!c.running;
+			renewBtn.hidden = !(c.domain && c.account);
+			rmBtn.hidden = !(c.domain || c.token_set || c.kind === "letsencrypt");
+		}
+		function draw(s, c) {
+			running = !!s.running || !!(c && c.running);
+			drawOpen(s, c); drawCopy(s); drawUpdates(s); drawCert(c);
+		}
+		function showError(e) {
+			var m = String(e.message || e);
+			clear(openWrap);
+			clear(copyWrap).appendChild(alertEl("warn", m === "ubus status 4" ?
+				"Mayhem Mobile's service isn't on this router." : m));
+		}
+		// Every 2 s while an update or a certificate is being got (and for a few seconds
+		// after one is asked for), otherwise every 30 s; not at all once the page is left
+		// (Only the latest asking draws and sets the next: a button that asks while another
+		// is on its way leaves one timer, not two)
+		function poll() {
+			var s, mine = ++gen;
+			if (timer) clearTimeout(timer);
+			timer = null;
+			call("pirate.mayhem", "status").then(function (r) {
+				s = r;
+				return call("pirate.cert", "status").catch(function () { return null; });
+			}).then(function (c) {
+				if (!gone && mine === gen) draw(s, c);
+			}).catch(function (e) {
+				if (!gone && mine === gen) showError(e);
+			}).then(function () {
+				if (gone || mine !== gen) return;
+				timer = setTimeout(poll, running || Date.now() < fastUntil ? 2000 : 30000);
+			});
+		}
+		function checkNow() {
+			checkStatus.className = "status"; checkStatus.textContent = "asking…";
+			checkBtn.disabled = true;
+			call("pirate.mayhem", "update").then(function (r) {
+				if (r.error) { checkStatus.className = "status err"; checkStatus.textContent = r.error; return; }
+				checkStatus.textContent = "";
+				fastUntil = Date.now() + 10000;
+				poll();
+			}).catch(function (e) {
+				checkBtn.disabled = false;
+				checkStatus.className = "status err";
+				checkStatus.textContent = String(e.message || e) === "unauthorized" ? "sign in to check" : String(e.message || e);
+			});
+		}
+		function certFail(e) {
+			getBtn.disabled = false;
+			certStatus.className = "status err";
+			certStatus.textContent = String(e.message || e) === "unauthorized" ? "sign in first" : String(e.message || e);
+		}
+		function issue() {
+			return call("pirate.cert", "issue", { accept_terms: true, staging: false }).then(function (r) {
+				if (r.error) { getBtn.disabled = false; certStatus.className = "status err"; certStatus.textContent = r.error; return; }
+				certStatus.textContent = "";
+				fastUntil = Date.now() + 10000;
+				poll();
+			});
+		}
+		// Save the domain and token (tried first, so a wrong one is said at once), then get the certificate
+		function getCert() {
+			var d = domIn.value.trim();
+			if (!d) { certStatus.className = "status err"; certStatus.textContent = "enter the domain"; return; }
+			certStatus.className = "status"; certStatus.textContent = "trying the token with Cloudflare…";
+			getBtn.disabled = true;
+			call("pirate.cert", "set", { domain: d, token: tokIn.value.trim(), zone: zoneIn.value.trim() }).then(function (r) {
+				if (r.error) { getBtn.disabled = false; certStatus.className = "status err"; certStatus.textContent = r.error; return; }
+				tokIn.value = ""; zoneIn.value = ""; domIn.value = r.domain || d;
+				return issue();
+			}).catch(certFail);
+		}
+		function renewCert() {
+			certStatus.className = "status"; certStatus.textContent = "asking…";
+			renewBtn.disabled = true;
+			issue().catch(function (e) { renewBtn.disabled = false; certFail(e); });
+		}
+		function removeCert() {
+			if (!confirm("Remove the domain and the Cloudflare token from the router, and go back to the router's own certificate?")) return;
+			certStatus.className = "status"; certStatus.textContent = "removing…";
+			call("pirate.cert", "clear").then(function () {
+				certStatus.textContent = "";
+				domIn.value = ""; tokIn.value = ""; zoneIn.value = ""; filled = false;
+				poll();
+			}).catch(certFail);
+		}
+		poll();
+	}
+
 	/* ---------- Drives (USB flash drives and disks) ---------- */
 
 	var USB_TIMER = null;
@@ -7612,7 +7969,7 @@
 
 	var GROUPS = [
 		["Overview", [["dashboard", "Dashboard"], ["messenger", "Messenger"]]],
-		["Radio", [["receivers", "Receivers"], ["listen", "Listen"], ["sensors", "Sensors"]]],
+		["Radio", [["receivers", "Receivers"], ["listen", "Listen"], ["sensors", "Sensors"], ["mayhem", "Mayhem Mobile"]]],
 		["Wi-Fi", [["survey", "Survey"], ["threats", "Threats"], ["handshake", "Handshakes"]]],
 		["Network", [["uplink", "Uplink"], ["clients", "Clients"], ["hosts", "Hosts"], ["capture", "Capture"]]],
 		["USB devices", [["drives", "Drives"], ["phone", "Phone"], ["flipper", "Flipper"], ["portapack", "PortaPack"], ["bluetooth", "Bluetooth"], ["dreampi", "DreamPi"]]],
@@ -7711,6 +8068,7 @@
 		if (id === "receivers") return renderReceivers();
 		if (id === "listen") return renderListen();
 		if (id === "sensors") return renderSensors();
+		if (id === "mayhem") return renderMayhem();
 		if (id === "hosts") return renderHosts();
 		if (id === "survey") return renderSurvey();
 		if (id === "threats") return renderThreats();

@@ -172,7 +172,7 @@ the left (on a phone, the menu button at the top opens them):
 | Group | Pages |
 |---|---|
 | Overview | Dashboard, Messenger (a MeshCore radio's messages, below) |
-| Radio | Receivers (pick a feature for each radio, and where to reach it), Listen (a receiver in the page: the band on screen, and its sound), Sensors (what rtl_433 has decoded) |
+| Radio | Receivers (pick a feature for each radio, and where to reach it), Listen (a receiver in the page: the band on screen, and its sound), Sensors (what rtl_433 has decoded), Mayhem Mobile (PortaPack Mayhem's receivers in the browser, from a copy on the card) |
 | Wi-Fi | Survey, Threats, Handshakes |
 | Network | Uplink (the network it joins), Clients (its own network's, and ad blocking), Hosts, Capture |
 | USB devices | Drives, Phone, Flipper, PortaPack, DreamPi |
@@ -182,7 +182,7 @@ the left (on a phone, the menu button at the top opens them):
 (its Wi-Fi and LAN jacks; the firewall keeps the network it joins out), to
 look at: the Dashboard, the radios (tuning one that is free, in *Listen*),
 Sensors, the Wi-Fi Survey (with where each network was seen) and Threats,
-Uplink, Bluetooth, Status, DreamPi, the firmware's version, what is plugged
+Uplink, Bluetooth, Status, DreamPi, Mayhem Mobile, the firmware's version, what is plugged
 in (drives, a phone, a Flipper or PortaPack with its live screen), and on
 the Messenger MeshCore's public channel, which anyone with a radio hears
 anyway. What is private needs the root password: Clients, Hosts, Capture,
@@ -386,6 +386,98 @@ for example, to use the RTL-SDR for ISM, disable `adsb` and enable `ism`.
   `dc2k2` and `dcvoip`, which DreamPi ships only as Raspberry Pi binaries.
   Settings are in `/etc/config/dreampi`; `logread -e dreampi -e pppd` shows the
   calls.
+
+**Mayhem Mobile:** [Mayhem Mobile](https://rocketgod.dev/mayhem-mobile/), a web
+app by someone else that brings PortaPack Mayhem's receivers to a browser over
+WebUSB, has a page of its own. The router keeps a copy of it on the microSD card
+(`mayhem-mobile/` at the card's root) and serves it over HTTPS on port 8443, so
+it works with no internet; *Open Mayhem Mobile* opens it in a new tab. The
+HackRF, PortaPack or RTL-SDR plugs into the phone or computer that opens it, not
+into the router, and the browser must be Chrome or Edge (not on an iPhone or
+iPad). `pirate-mayhem` fetches the files the site lists (its `precache.json`)
+and swaps the new copy in only when every one has arrived, so a poor connection
+never leaves the old one broken; it looks when the router gets online and every
+6 hours, and *Check now* on the page does it too (that asks for the password).
+The copy itself is only on the card, which needs
+`storage.min_free_mb` free; the router's flash holds just a list of the copy's
+files and their md5sums (`/etc/pirate-mayhem/manifest`, about 2.5 KB, written
+only when a new version is saved, and kept across upgrades). WebUSB works only on a secure page, so port 8443 has
+a certificate (`pirate-cert`): the router makes its own, which the browser warns
+about the first time (Advanced, then Proceed). It is kept in `/etc/pirate-cert/`
+across upgrades, never on the card, which can be shared over SMB. The card's
+share hides the `mayhem-mobile` folder from browsing, but that protects nothing:
+ksmbd matches the hiding against the whole path, case sensitively, so a file
+written by its full path or another spelling gets through. What protects the app
+is a rule: the copy is served only while nobody but the owner can write the card
+over the network, that is, while the card is not shared over SMB, or is shared
+with a share password (the owner holds it). The web server serves what is on the
+card when it is asked, so a check at one moment would not be enough. The copy is
+served through a link in the server's web root, made in RAM by `pirate-mayhem
+verify` only when the rule holds, and taken away otherwise (the page says why, and
+to set a share password on the Drives page, or turn off sharing the card).
+Whenever the sharing changes (pirate-usb) it runs again at once, so setting a
+password brings the app back and sharing the card without one takes it down. Whoever
+can handle the card itself is out of scope. The list on the flash adds a second
+check, of what the card holds: the md5sum of each file is taken as it is downloaded,
+before it can be touched, and after the swap the copy must match it before the link
+is made; a copy damaged on the card, or half written, is not served either, and is
+fetched again (a file changed, missing or added is damage). It runs when the server
+starts, when a card is put in or taken out, at the start of every check and after
+every update; a copy from before the list existed is fetched again once. The app is opened under a
+name of its own, `mayhem.lan` (`mayhem.<domain>` once a domain is set, below),
+which the router's own DNS answers, and never under the name the router's pages
+are opened by: browsers scope cookies by host name, not by port, so under the
+same name the app's scripts, which update themselves from their site, could read
+the UI's sign-in cookie. The page warns if the router's DNS does not answer the
+name: dnsmasq does so only while it serves DHCP on the LAN, and not if another
+DHCP server is seen there; then add a DNS entry for the name that points at the
+router, in the DNS your devices use. (A router whose own hostname is exactly
+`mayhem` can't use `mayhem.lan` for both itself and the app: give it another
+hostname.) The UI itself stays on plain HTTP: the Listen page
+streams over `ws://`, which a browser blocks on an HTTPS page.
+
+**A domain for it** (optional): the router's own certificate makes a browser warn
+the first time, and a browser treats such a page as less trusted: it keeps no
+copy of the app in its own HTTP cache, and the app's service worker and install
+may not work. A domain you own, whose DNS is on Cloudflare, gets a certificate
+from Let's Encrypt that browsers trust. On the Mayhem Mobile page, signed in,
+enter the domain (say `example.com`) and a Cloudflare API token, and press
+*Save and get certificate*. The token reaches the router over the UI's plain
+http, as the router's password does, so enter it on the router's own network. Making the token in Cloudflare: My Profile, API
+Tokens, Create Token, the "Edit zone DNS" template, for the domain's zone; also
+add Zone, Zone, Read to it, or enter the zone's ID (on the domain's Overview
+page) in the page's Zone ID field, because the template alone cannot look the
+zone up (Cloudflare then answers with an empty list, which the page reads as
+that advice, not as "no such zone"). Getting the certificate registers the router with Let's Encrypt (no
+email address) and accepts its Subscriber Agreement, which the page says. The
+router is never reachable from the internet, so the certificate is proved by a
+DNS record: `pirate-cert` (with `uacme` and a hook, `pirate-cert-hook`) puts a
+short-lived TXT record at `_acme-challenge.mayhem.<domain>` through Cloudflare's
+API,
+waits for the zone's own name servers to show it, and takes it away again. The
+token is kept on the router's flash in `/etc/pirate-cert/cloudflare`, readable
+by root only, never on the card, and is never shown again, not even to
+the page. It is renewed by itself: `pirate-cert renew` runs daily from cron
+and when the router comes online (`uacme` only acts when a renewal is due),
+and if a Let's Encrypt certificate ever runs out the router's own takes its
+place, so the server always has a good one. *Renew now* and *Remove* (back to
+the router's own certificate, the token forgotten) are on the page. The page's
+*Open Mayhem Mobile* button uses `mayhem.<domain>`, and the certificate is for
+that name (the app's own name, apart from the router's pages). The router's own
+DNS answers `mayhem.<domain>` with the router's addresses (dnsmasq's
+`interface_name`, so IPv6 too), so on its network it works with no internet. It
+does not answer the bare domain: that may be your own website, and is left alone.
+If you opened the router's pages under `mayhem.` anything, they send the browser
+on to the app at once. A phone that
+uses its own DNS (Android's Private DNS set to a provider) won't find the router
+by that name, but Automatic is fine. To try it without touching the live
+certificate or Let's Encrypt's rate limits, use its test server: `pirate-cert
+issue --staging --accept-terms` on the router gets a certificate from it and
+installs nothing. The web server is its own uhttpd (`/etc/init.d/pirate-mayhem`,
+not an instance of OpenWrt's), offering only ChaCha20-Poly1305: the router has
+no AES hardware, and measured at 6.2 MB/s against 1.5 MB/s for AES-GCM over
+HTTPS, which every current browser supports. Its web root is made in RAM at
+start, with a link to the copy wherever the card is mounted.
 
 **USB drives:** plug a flash drive or disk into the USB port (through the hub
 if a radio is in too) and within a few seconds it is mounted at
@@ -1280,7 +1372,7 @@ Not yet run:
 | `feed/utils/pirate-radio-ui/files/` | the web UI (`index.html`, `app.js`, `style.css`) and the firmware-upload CGI, served at `/` |
 | `feed/utils/pirate-radio-ui/files/sdr/` | the Listen page's receiver: the page's part (`receiver.js`) and the signal processing, which runs in a worker (`worker.js`, `dsp.js`; `siggen.js` is the simulated band of the demo mode) |
 | `feed/utils/pirate-radio-ui/files/bt/` | the Bluetooth page's scanner (`scanner.js`: what the dongle hears made into devices) and the names of makers and services it shows (`names.js`, made by `scripts/bt-names.py`) |
-| `feed/utils/pirate-radio-ui/root/` | the UI's rpcd/ubus backends: router basics, its ports and the USB port's power (`pirate-router`, with the `pirate-usbport` init script for boot), access (`pirate-access`: SSH, sign-ins, the terminal), firmware, capture, handshake, DreamPi, USB drives (`pirate-usb`, with its init script and block hotplug hook), and the SDR (`pirate.sdr`) and recon (`pirate-recon` / `pirate-survey` / `pirate-threats` / `pirate-dashboard`) tools |
+| `feed/utils/pirate-radio-ui/root/` | the UI's rpcd/ubus backends: router basics, its ports and the USB port's power (`pirate-router`, with the `pirate-usbport` init script for boot), access (`pirate-access`: SSH, sign-ins, the terminal), firmware, capture, handshake, DreamPi, Mayhem Mobile (`pirate-mayhem`, with the certificate for its port, `pirate-cert`, and its web server's init script and a uci-defaults script), USB drives (`pirate-usb`, with its init script and block hotplug hook), and the SDR (`pirate.sdr`) and recon (`pirate-recon` / `pirate-survey` / `pirate-threats` / `pirate-dashboard`) tools |
 | `config/packages.txt` | what goes into the image on top of OpenWrt's defaults |
 | `config/full.config` | full-build options (spectral scan, ath10k) |
 | `config/full-patches/` | the full build's changes to OpenWrt's own source, put on by `build-full.sh` (the GL-AR750S's device tree: the USB port's power switchable) |

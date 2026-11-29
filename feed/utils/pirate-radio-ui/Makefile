@@ -23,7 +23,8 @@ define Package/pirate-radio-ui
   CATEGORY:=Utilities
   TITLE:=Pirate Radio web UI (the device's interface, over ubus)
   DEPENDS:=+uhttpd +uhttpd-mod-ubus +rpcd +umdns +tcpdump-mini +iw +pirate-radio \
-	+ucode +ucode-mod-fs +ucode-mod-uci +arp-scan +arp-scan-database +nmap +ip-full
+	+ucode +ucode-mod-fs +ucode-mod-uci +arp-scan +arp-scan-database +nmap +ip-full \
+	+openssl-util +uacme
   PKGARCH:=all
 endef
 
@@ -98,6 +99,34 @@ define Package/pirate-radio-ui/install
 	$(INSTALL_BIN) ./root/usr/libexec/pirate-usb-list $(1)/usr/libexec/pirate-usb-list
 	$(INSTALL_BIN) ./root/usr/libexec/rpcd/pirate.usb $(1)/usr/libexec/rpcd/pirate.usb
 	$(INSTALL_DATA) ./root/usr/share/rpcd/acl.d/pirate-usb.json $(1)/usr/share/rpcd/acl.d/pirate-usb.json
+	# Mayhem Mobile (a third party's web app for a HackRF or RTL-SDR plugged into
+	# the phone or computer) kept on the microSD card by pirate-mayhem, and served
+	# over HTTPS on port 8443 from there by a uhttpd of its own (the
+	# pirate-mayhem init script, not an instance of OpenWrt's uhttpd service,
+	# which cannot choose ciphers: ChaCha20 is 4x faster here; 97-pirate-mayhem
+	# enables it and sets the rest up). pirate-cert makes the certificate it needs (openssl-util)
+	# and keeps it in /etc/pirate-cert, which an upgrade keeps. For a domain the
+	# user sets (a Cloudflare token too), pirate-cert gets a Let's Encrypt
+	# certificate instead, with uacme and its DNS-01 hook. The copy is on
+	# the card; the init script makes the web root (a page and a link to the
+	# copy, wherever the card is mounted) in RAM. The network coming up,
+	# and cron, look for a new version and renew the certificate.
+	$(INSTALL_DIR) $(1)/usr/share/pirate-mayhem
+	$(INSTALL_DATA) ./root/usr/share/pirate-mayhem/index.html $(1)/usr/share/pirate-mayhem/index.html
+	$(INSTALL_BIN) ./root/usr/sbin/pirate-mayhem $(1)/usr/sbin/pirate-mayhem
+	$(INSTALL_BIN) ./root/etc/init.d/pirate-mayhem $(1)/etc/init.d/pirate-mayhem
+	$(INSTALL_BIN) ./root/usr/sbin/pirate-cert $(1)/usr/sbin/pirate-cert
+	$(INSTALL_BIN) ./root/usr/libexec/pirate-cert-hook $(1)/usr/libexec/pirate-cert-hook
+	$(INSTALL_BIN) ./root/usr/libexec/rpcd/pirate.mayhem $(1)/usr/libexec/rpcd/pirate.mayhem
+	$(INSTALL_BIN) ./root/usr/libexec/rpcd/pirate.cert $(1)/usr/libexec/rpcd/pirate.cert
+	$(INSTALL_DATA) ./root/usr/share/rpcd/acl.d/pirate-mayhem.json $(1)/usr/share/rpcd/acl.d/pirate-mayhem.json
+	$(INSTALL_DATA) ./root/usr/share/rpcd/acl.d/pirate-cert.json $(1)/usr/share/rpcd/acl.d/pirate-cert.json
+	$(INSTALL_BIN) ./root/etc/uci-defaults/97-pirate-mayhem $(1)/etc/uci-defaults/97-pirate-mayhem
+	$(INSTALL_DATA) ./root/etc/hotplug.d/iface/40-pirate-mayhem $(1)/etc/hotplug.d/iface/40-pirate-mayhem
+	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/pirate-cert $(1)/lib/upgrade/keep.d/pirate-cert
+	# The list of the copy's files (pirate-mayhem verify), on the flash, kept across upgrades
+	$(INSTALL_DATA) ./root/lib/upgrade/keep.d/pirate-mayhem $(1)/lib/upgrade/keep.d/pirate-mayhem
+	$(INSTALL_DATA) ./root/etc/hotplug.d/block/30-pirate-mayhem $(1)/etc/hotplug.d/block/30-pirate-mayhem
 	# Router basics
 	$(INSTALL_BIN) ./root/usr/sbin/pirate-router $(1)/usr/sbin/pirate-router
 	$(INSTALL_BIN) ./root/usr/libexec/rpcd/pirate.router $(1)/usr/libexec/rpcd/pirate.router
@@ -170,10 +199,22 @@ define Package/pirate-radio-ui/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
 	[ -f /etc/uci-defaults/95-pirate-radio-ui ] && ( . /etc/uci-defaults/95-pirate-radio-ui ) >/dev/null 2>&1
+	[ -f /etc/uci-defaults/97-pirate-mayhem ] && ( . /etc/uci-defaults/97-pirate-mayhem ) >/dev/null 2>&1
 	/usr/sbin/pirate-access term_setup >/dev/null 2>&1
 	/etc/init.d/rpcd reload >/dev/null 2>&1
 	/etc/init.d/uhttpd reload >/dev/null 2>&1
+	/etc/init.d/dnsmasq reload >/dev/null 2>&1
+	[ -x /etc/init.d/pirate-mayhem ] && /etc/init.d/pirate-mayhem restart >/dev/null 2>&1
+	# A first look for Mayhem Mobile, without holding the install up
+	( /usr/sbin/pirate-mayhem check >/dev/null 2>&1 & )
 }
+exit 0
+endef
+
+# Mayhem Mobile's lines out of cron (as acme-common does)
+define Package/pirate-radio-ui/prerm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || sed -i -e '/pirate-mayhem check/d' -e '/pirate-cert ensure/d' -e '/pirate-cert renew/d' /etc/crontabs/root 2>/dev/null
 exit 0
 endef
 

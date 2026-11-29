@@ -1,0 +1,122 @@
+#!/bin/sh
+# pirate-cert-hook: uacme's hook for pirate-cert (see there). Answers Let's
+# Encrypt's DNS-01 challenge by putting the proof in a TXT record at
+# _acme-challenge.<domain> in the domain's Cloudflare zone, through Cloudflare's
+# API, and taking it out again afterwards. Run by uacme:
+#
+#   pirate-cert-hook <begin|done|failed> <type> <domain> <token> <auth>
+#
+# begin: exit 0 accepts the challenge, anything else declines it (and uacme
+# calls nothing after that). For dns-01, <auth> is already what goes in the
+# record. Other challenge types are declined: the router can't be reached from
+# the internet.
+#
+# The Cloudflare token and zone are in /etc/pirate-cert/cloudflare (0600).
+# The token goes only in the Authorization header of uclient-fetch's command
+# line, so it is in /proc/<pid>/cmdline for the moment a call runs. The other
+# processes on the router are system daemons, so that is acceptable. It is never
+# printed or logged.
+
+# Overridable for tests.
+DIR=${PIRATE_CERT_DIR:-/etc/pirate-cert}
+RUN=${PIRATE_CERT_RUN:-/var/run/pirate-cert}
+FETCH=${PIRATE_CERT_FETCH:-uclient-fetch}
+API=${PIRATE_CF_API:-https://api.cloudflare.com/client/v4}
+# How long to wait for the zone's name servers to show the record: this many
+# tries, this many seconds apart; and the wait if they can't be asked
+TRIES=${PIRATE_CERT_TRIES:-18}
+POLL=${PIRATE_CERT_POLL:-5}
+FALLBACK=${PIRATE_CERT_FALLBACK:-20}
+COMMENT="pirate-radio acme"
+
+method=$1
+type=$2
+ident=$3
+auth=$5
+
+[ "$type" = dns-01 ] || exit 1
+case "$ident" in "" | *[!a-z0-9.-]*) exit 1 ;; esac
+
+TOKEN=$(sed -n 's/^token=//p' "$DIR/cloudflare" 2> /dev/null | head -n 1)
+ZONE=$(sed -n 's/^zone=//p' "$DIR/cloudflare" 2> /dev/null | head -n 1)
+[ -n "$TOKEN" ] && [ -n "$ZONE" ] || exit 1
+NAME=_acme-challenge.$ident
+IDFILE=$RUN/record.$ident
+
+# cf <method> <path> [body]: the answer on standard output
+cf() {
+	if [ -n "$3" ]; then
+		"$FETCH" -q -T 20 -O - --header="Authorization: Bearer $TOKEN" \
+			--header='Content-Type: application/json' --method="$1" --body-data="$3" "$API$2" 2> /dev/null
+	else
+		"$FETCH" -q -T 20 -O - --header="Authorization: Bearer $TOKEN" \
+			--header='Content-Type: application/json' --method="$1" "$API$2" 2> /dev/null
+	fi
+}
+
+delete_record() {
+	cf DELETE "/zones/$ZONE/dns_records/$1" > /dev/null
+}
+
+# Records of ours this name still has, from a run that was cut off
+delete_leftovers() {
+	local out id
+	out=$(cf GET "/zones/$ZONE/dns_records?type=TXT&name=$NAME&per_page=50")
+	for id in $(jsonfilter -s "$out" -e "@.result[@.comment=\"$COMMENT\"].id" 2> /dev/null); do
+		delete_record "$id"
+	done
+}
+
+# name_servers: the domain's own name servers, found by asking up the labels
+# of the name for the zone's NS records
+name_servers() {
+	local n="$ident" ns
+	while :; do
+		ns=$(nslookup -type=NS "$n" 1.1.1.1 2> /dev/null | sed -n 's/.*nameserver = \([^ ]*\)/\1/p' | sed 's/\.$//')
+		if [ -n "$ns" ]; then echo "$ns"; return; fi
+		case "$n" in *.*.*) n=${n#*.} ;; *) return ;; esac
+	done
+}
+
+# wait_for_record: until every name server of the zone answers with the record
+# (their own answer, not a public resolver's, which may remember "no such
+# record"); if they can't be asked, a fixed wait
+wait_for_record() {
+	local servers s i ok
+	servers=$(name_servers)
+	if [ -z "$servers" ]; then
+		sleep "$FALLBACK"
+		return
+	fi
+	i=0
+	while [ "$i" -lt "$TRIES" ]; do
+		ok=1
+		for s in $servers; do
+			nslookup -type=TXT "$NAME" "$s" 2> /dev/null | grep -qF "$auth" || ok=0
+		done
+		[ "$ok" = 1 ] && return
+		i=$((i + 1))
+		sleep "$POLL"
+	done
+}
+
+case "$method" in
+begin)
+	mkdir -p "$RUN" || exit 1
+	delete_leftovers
+	out=$(cf POST "/zones/$ZONE/dns_records" "{\"type\":\"TXT\",\"name\":\"$NAME\",\"content\":\"\\\"$auth\\\"\",\"ttl\":60,\"comment\":\"$COMMENT\"}")
+	[ "$(jsonfilter -s "$out" -e '@.success' 2> /dev/null)" = true ] || exit 1
+	jsonfilter -s "$out" -e '@.result.id' > "$IDFILE" 2> /dev/null
+	wait_for_record
+	exit 0
+	;;
+done | failed)
+	if [ -s "$IDFILE" ]; then
+		read -r id < "$IDFILE"
+		delete_record "$id"
+		rm -f "$IDFILE"
+	fi
+	exit 0
+	;;
+esac
+exit 1

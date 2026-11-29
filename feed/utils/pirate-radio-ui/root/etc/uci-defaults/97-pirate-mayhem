@@ -1,0 +1,51 @@
+#!/bin/sh
+# Mayhem Mobile on the router (pirate-mayhem): the web server for the copy kept
+# on the microSD card (its own service, /etc/init.d/pirate-mayhem: HTTPS on port
+# 8443, since WebUSB needs a secure page), the certificate it needs, and the
+# cron lines that keep both fresh. Idempotent: it also runs when the package is
+# installed on a running router.
+
+# The server is not a uhttpd instance in UCI (an earlier version made one)
+uci -q delete uhttpd.mayhem
+
+# The router's own pages stay on plain HTTP: the Listen page streams radio
+# samples over ws://<router>:8073, which a browser blocks on an HTTPS page.
+# (OpenWrt's defaults listen on 443 too, but nothing was ever served there:
+# there was no certificate. With openssl in the image, uhttpd's own init would
+# now make a self-signed key and open 443 for the router's pages.)
+uci -q delete uhttpd.main.listen_https
+uci commit uhttpd
+
+# The name the app is opened at: mayhem.lan (mayhem.<domain> once a domain is
+# set; see pirate-cert), never a name the router's own pages are opened under,
+# because cookies are scoped by host name, not by port. The router's DNS
+# answers it with the router's own addresses, IPv4 and IPv6 (dnsmasq's
+# interface_name for the LAN; it takes effect only while dnsmasq serves DHCP
+# on the LAN).
+if [ -n "$(uci -q get dhcp.lan)" ]; then
+	uci -q del_list dhcp.lan.interface_name=mayhem.lan
+	uci add_list dhcp.lan.interface_name=mayhem.lan
+	# An earlier version also answered the domain itself (a user's own website
+	# may be there): only mayhem.<domain> is the router's now
+	d=$(cat "${PIRATE_CERT_DIR:-/etc/pirate-cert}/domain" 2> /dev/null)
+	[ -z "$d" ] || uci -q del_list "dhcp.lan.interface_name=$d"
+	uci commit dhcp
+fi
+
+# The certificate, before the server starts (nothing to reload yet)
+/usr/sbin/pirate-cert ensure --no-reload
+
+[ -x /etc/init.d/pirate-mayhem ] && /etc/init.d/pirate-mayhem enable
+
+# Look for a new version every 6 hours, at an odd minute so that routers do
+# not all ask the site on the hour; the certificate daily (a Let's Encrypt
+# one is renewed, if a domain is set; the router's own is made again if it
+# runs out)
+touch /etc/crontabs/root
+grep -q 'pirate-mayhem check' /etc/crontabs/root ||
+	echo '23 */6 * * * /usr/sbin/pirate-mayhem check > /dev/null 2>&1' >> /etc/crontabs/root
+sed -i 's#/usr/sbin/pirate-cert ensure#/usr/sbin/pirate-cert renew#' /etc/crontabs/root
+grep -q 'pirate-cert renew' /etc/crontabs/root ||
+	echo '41 4 * * * /usr/sbin/pirate-cert renew > /dev/null 2>&1' >> /etc/crontabs/root
+
+exit 0

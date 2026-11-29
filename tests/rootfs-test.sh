@@ -1667,9 +1667,17 @@ uenv() {
 	env PATH="$UM:$PATH" PIRATE_USB_ROOT="$U/mnt/usb" PIRATE_USB_RUN="$U/run" PIRATE_SYSFS="$U/sys" \
 		PIRATE_DEV_ROOT="$U" PIRATE_MOUNTS="$U/mounts" PIRATE_USB_INIT="$UM/pirate-usb-init" \
 		PIRATE_KSMBD_INIT="$UM/ksmbd-init" PIRATE_WSDD2_INIT="$UM/wsdd2-init" PIRATE_KSMBD_ADDUSER="$UM/adduser" \
-		PIRATE_KSMBD_SHARES="$U/run/config/ksmbd" PIRATE_KSMBD_PWDDB="$U/ksmbdpwd.db" PIRATE_CARD_MP="$U/sdcard" "$@"
+		PIRATE_KSMBD_SHARES="$U/run/config/ksmbd" PIRATE_KSMBD_PWDDB="$U/ksmbdpwd.db" PIRATE_CARD_MP="$U/sdcard" \
+		PIRATE_MAYHEM_TOOL="$UM/mayhem-stub" "$@"
 }
 pu() { uenv pirate-usb "$@"; }
+# Mayhem Mobile's verify, as pirate-usb asks for it when the sharing changes: what it was given and held
+cat > "$UM/mayhem-stub" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$USB_T/mayhem.log"
+ls "/proc/$$/fd" 2> /dev/null | tr '\n' ' ' >> "$USB_T/mayhem.fds"
+EOF
+chmod 755 "$UM/mayhem-stub"
 # mkdisk <disk> <usb|mmc> <vendor> <model>; mkpart <disk> <partition> <block info>
 mkdisk() {
 	local d="$U/sys/devices/platform/ahb/mmc0/block/$1"
@@ -1843,6 +1851,15 @@ check "usb card: the status says it is in, not shared" [ "$(ujs '@.card') $(ujs 
 : > "$U/calls"
 pu set '' 1 > "$U/status.json"
 check "usb card: asked to, it is shared as microSD" sh -c "grep -qx 'mount -o bind $U/sdcard $U/mnt/usb/microSD' '$U/calls' && grep -q '^/dev/sda1 $U/mnt/usb/microSD exfat ' '$U/mounts' && grep -q \"name 'microSD'\" '$U/run/config/ksmbd'"
+rm -f "$U/mayhem.log" "$U/mayhem.fds"
+# shellcheck disable=SC3023
+( exec 1000> "$U/fd1000"; exec 9> "$U/fd9"; pu set '' 1 > /dev/null )
+sleep 1
+check "usb card: changing the sharing asks Mayhem Mobile to look again (its copy is served only while nobody can write the card)" [ "$(cat "$U/mayhem.log" 2> /dev/null | head -n 1)" = verify ]
+check "usb card: and that is run without procd's lock (fd 1000) or the script's (fd 9)" [ -s "$U/mayhem.fds" -a -z "$(grep -w -e 1000 -e 9 "$U/mayhem.fds")" ]
+check "usb card: card_open: the card shared, and a password or not" [ "$(pu card_open)" = "$([ "$(ujs '@.password')" = true ] && echo 0 || echo 1)" ]
+check "usb card: its share hides Mayhem Mobile's folder from browsing (not a protection: the app is checked against a list on the flash)" sh -c "grep -A12 \"name 'microSD'\" '$U/run/config/ksmbd' | grep -q \"veto_files '/mayhem-mobile/'\""
+check "usb card: and only its share does" [ "$(grep -c veto_files "$U/run/config/ksmbd")" = 1 ]
 check "usb card: the status marks it, and sharing stays on" [ "$(ujs '@.card') $(ujs '@.enabled') $(ujs '@.drives[@.name="microSD"].card') $(ujs '@.drives[@.name="microSD"].model') $(ujs '@.drives[@.name="My_Stick"].card')" = "true true true microSD card false" ]
 check "usb card: it can't be ejected" [ "$(pu eject microSD | jsonfilter -e '@.error')" = "the microSD card can't be ejected here: turn off sharing it instead" ]
 check "usb card: still shared after that, its reader left on" sh -c "grep -q '^/dev/sda1 $U/mnt/usb/microSD ' '$U/mounts' && [ ! -s '$U/sys/block/sda/device/delete' ]"
@@ -2936,6 +2953,1224 @@ check "public: the page's own list of it is the same" sh -c '
 		b=$(jsonfilter -i /tmp/pub-page.json -e "@[\"$o\"][*]" | sort | tr "\n" " ")
 		[ "$a" = "$b" ] || { echo "$o: ACL [$a] page [$b]"; exit 1; }
 	done'
+
+echo "# Mayhem Mobile (pirate-mayhem) and the certificate for its port (pirate-cert)"
+MM=$T/mayhem
+mkdir -p "$MM/bin" "$MM/ctl" "$MM/proc" "$MM/mnt" "$MM/run"
+# Stand-ins: the mount table (the card mounted, or not), and uclient-fetch,
+# which serves $MM/web by URL. A file named in ctl/fail answers with an error,
+# ctl/offline cannot be reached (exit 4, as uclient-fetch's network failure),
+# and with ctl/swap the site changes between the first fetch of its list and
+# the second.
+printf '%s\n' "/dev/mmcblk0p1 $MM/mnt exfat rw 0 0" > "$MM/proc/mounts.card"
+: > "$MM/proc/mounts.none"
+cat > "$MM/bin/uclient-fetch" <<'EOF'
+#!/bin/sh
+out=
+url=
+while [ $# -gt 0 ]; do
+	case "$1" in -O) out=$2; shift ;; -T) shift ;; -q) ;; *) url=$1 ;; esac
+	shift
+done
+rel=${url#"$MM_BASE"}
+echo "$rel" >> "$MM_CTL/log"
+# What the run that asked holds open (its parent's file descriptors)
+{ ls "/proc/$PPID/fd" 2> /dev/null | tr '\n' ' '; echo; } >> "$MM_CTL/fds"
+[ -e "$MM_CTL/offline" ] && exit 4
+[ -n "$rel" ] || rel=index.html
+echo "$rel $(ulimit -f)" >> "$MM_CTL/ulimit"
+[ "$rel" = "$(cat "$MM_CTL/fail" 2> /dev/null)" ] && exit 8
+# (writes past any limit it was given, so that it is the system that ends it)
+[ "$rel" = "$(cat "$MM_CTL/toobig" 2> /dev/null)" ] && { head -c 3000000 /dev/zero > "$out"; exit $?; }
+if [ "$rel" = precache.json ]; then
+	n=$(cat "$MM_CTL/n" 2> /dev/null || echo 0)
+	n=$((n + 1))
+	echo "$n" > "$MM_CTL/n"
+	[ "$n" -ge 2 ] && [ -e "$MM_CTL/swap" ] && rel=precache.alt.json
+fi
+[ -f "$MM_WEB/$rel" ] || exit 8
+cp "$MM_WEB/$rel" "$out"
+# After this file: the card is pulled out (the mount table empties), or what is free runs low
+[ "$rel" = "$(cat "$MM_CTL/fill" 2> /dev/null)" ] && echo 100 > "$MM_CTL/free-kb"
+[ "$rel" = "$(cat "$MM_CTL/pull" 2> /dev/null)" ] && : > "$PIRATE_PROC/mounts"
+[ "$rel" = "$(cat "$MM_CTL/open-during" 2> /dev/null)" ] && echo 1 > "$MM_CTL/card-open"
+exit 0
+EOF
+# What a running update looks like to the lock: a process with the tool's name
+cat > "$MM/bin/pirate-mayhem-wait" <<'EOF'
+#!/bin/sh
+sleep 30
+EOF
+# df, with what is free from ctl/free-kb
+cat > "$MM/bin/df" <<'EOF'
+#!/bin/sh
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+echo "/dev/x 1 0 $(cat "$MM_CTL/free-kb" 2> /dev/null || echo 999999999) 0% /mnt"
+EOF
+# pirate-usb's card_open: 1 if ctl/card-open says so
+cat > "$MM/bin/usb-stub" <<'EOF'
+#!/bin/sh
+[ "$1" = card_open ] && { cat "$MM_CTL/card-open" 2> /dev/null || echo 0; }
+EOF
+# sync, which can change a file after it was downloaded and before it is swapped in
+cat > "$MM/bin/sync" <<'EOF'
+#!/bin/sh
+[ -e "$MM_CTL/tamper-new" ] && echo evil >> "$MM_NEW/build/app.js"
+exit 0
+EOF
+chmod 755 "$MM/bin/uclient-fetch" "$MM/bin/pirate-mayhem-wait" "$MM/bin/df" "$MM/bin/usb-stub" "$MM/bin/sync"
+mmenv() {
+	env PATH="$MM/bin:$PATH" PIRATE_PROC="$MM/proc" PIRATE_MAYHEM_MOUNT="$MM/mnt" \
+		PIRATE_MAYHEM_RUN="$MM/run" PIRATE_MAYHEM_URL=https://example.test/mayhem-mobile/ \
+		PIRATE_MAYHEM_MIN_FREE_MB="${MM_MIN_FREE:-1}" PIRATE_MAYHEM_MAX_BYTES="${MM_MAX:-}" PIRATE_MAYHEM_MANIFEST="$MM/flash/manifest" PIRATE_USB="$MM/bin/usb-stub" MM_BASE=https://example.test/mayhem-mobile/ MM_CTL="$MM/ctl" MM_WEB="$MM/web" MM_NEW="$MM/mnt/mayhem-mobile/new" "$@"
+}
+# mm: the tool, with the card in (mmn: with no card)
+mm() { cp "$MM/proc/mounts.card" "$MM/proc/mounts"; mmenv pirate-mayhem "$@"; }
+mmn() { cp "$MM/proc/mounts.none" "$MM/proc/mounts"; mmenv pirate-mayhem "$@"; }
+mm_res() { jsonfilter -e '@.result'; }
+mm_commit() { jsonfilter -i "$SITE/precache.json" -e '@.commit'; }
+mm_reset() { : > "$MM/ctl/log"; rm -f "$MM/ctl/n" "$MM/ctl/swap" "$MM/ctl/fail" "$MM/ctl/offline" "$MM/ctl/pull" "$MM/ctl/fill" "$MM/ctl/toobig" "$MM/ctl/free-kb" "$MM/ctl/ulimit" "$MM/ctl/fds" "$MM/ctl/tamper-new" "$MM/ctl/open-during"; }
+# mm_idle: wait for a background run to begin (it fetches: the log) and to end
+mm_idle() {
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+		[ -s "$MM/ctl/log" ] && break
+		sleep 1
+	done
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+		[ "$(mm status | jsonfilter -e '@.running')" = false ] && break
+		sleep 1
+	done
+}
+# mm_list <commit> <the entries of "files">: the site's list of files
+mm_list() { printf '{"commit":"%s","files":[%s]}\n' "$1" "$2" > "$MM/web/precache.json"; }
+# mm_site <commit> <tag> <the entries of "files"> <version's last number>:
+# the site as one deploy leaves it
+mm_site() {
+	rm -rf "$MM/web"
+	mkdir -p "$MM/web/assets" "$MM/web/build"
+	echo "<html>$2</html>" > "$MM/web/index.html"
+	# (over 512 bytes, so that the limits of the files that follow are told apart)
+	printf '<!-- %0600d -->\n' 0 >> "$MM/web/index.html"
+	echo "// sw $2" > "$MM/web/sw.js"
+	echo "{\"a\":\"$2\"}" > "$MM/web/assets/a.json"
+	echo "// app $2" > "$MM/web/build/app.js"
+	printf '{"version":"0.9.%s","versionCode":1,"commit":"%s","builtAt":"2026-11-29T19:16:42Z"}\n' "$4" "$1" > "$MM/web/version.json"
+	mm_list "$1" "$3"
+}
+FILES='"./","./assets/a.json","./build/app.js","./version.json"'
+SITE=$MM/mnt/mayhem-mobile/site
+
+# No card: nothing is fetched, and nothing is written
+mm_site aaaa111 one "$FILES" 83
+mm_reset
+r=$(mmn update)
+check "mayhem: no card in: nocard" [ "$(echo "$r" | mm_res)" = nocard ]
+check "mayhem: no card in: nothing fetched" [ ! -s "$MM/ctl/log" ]
+check "mayhem: no card in: nothing written" [ ! -e "$MM/mnt/mayhem-mobile" ]
+r=$(mmn status)
+check "mayhem: no card in: status says so" [ "$(echo "$r" | jsonfilter -e '@.card')" = false ]
+check "mayhem: no card in: status shows no copy" [ -z "$(echo "$r" | jsonfilter -e '@.copy')" ]
+check "mayhem: no card in: start refuses" [ "$(mmn start | jsonfilter -e '@.error')" = "no microSD card is mounted at $MM/mnt" ]
+# Not enough room on the card
+r=$(MM_MIN_FREE=999999999 mm update)
+check "mayhem: a card without room for it: failed" [ "$(echo "$r" | mm_res)" = failed ]
+check "mayhem: a card without room for it: says how much room it has" [ -n "$(echo "$r" | jsonfilter -e '@.message' | grep 'MB free')" ]
+check "mayhem: a card without room for it: nothing fetched" [ ! -s "$MM/ctl/log" ]
+
+# The first copy
+r=$(mm update)
+check "mayhem: first copy: updated" [ "$(echo "$r" | mm_res)" = updated ]
+check "mayhem: first copy: the start page is saved as index.html" has "$SITE/index.html" "<html>one</html>"
+check "mayhem: first copy: every file at its own path" [ -f "$SITE/assets/a.json" -a -f "$SITE/build/app.js" -a -f "$SITE/version.json" ]
+check "mayhem: first copy: the service worker, which the list leaves out, and the list itself" [ -f "$SITE/sw.js" -a -f "$SITE/precache.json" ]
+check "mayhem: first copy: no staging or old copy left" [ ! -e "$MM/mnt/mayhem-mobile/new" -a ! -e "$MM/mnt/mayhem-mobile/old" ]
+check "mayhem: first copy: nothing is running, and the progress is put away" [ "$(mm status | jsonfilter -e '@.running')" = false -a ! -e "$MM/run/progress" ]
+mm status > "$MM/status.json"
+check "mayhem: status: the card" [ "$(jsonfilter -i "$MM/status.json" -e '@.card')" = true ]
+check "mayhem: status: the copy's version" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.version')" = 0.9.83 ]
+check "mayhem: status: the copy's commit" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.commit')" = aaaa111 ]
+check "mayhem: status: when the copy was built" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.built_at')" = 2026-11-29T19:16:42Z ]
+check "mayhem: status: when it was saved" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.saved_at')" -gt 1700000000 ]
+# index, assets, build, version, sw.js, and precache.json
+check "mayhem: status: six files" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.files')" = 6 ]
+mm_bytes=0
+for f in index.html sw.js assets/a.json build/app.js version.json precache.json; do
+	mm_bytes=$((mm_bytes + $(wc -c < "$SITE/$f")))
+done
+check "mayhem: status: the bytes of them all" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.bytes')" = "$mm_bytes" ]
+check "mayhem: status: not running" [ "$(jsonfilter -i "$MM/status.json" -e '@.running')" = false ]
+check "mayhem: status: the last check updated it" [ "$(jsonfilter -i "$MM/status.json" -e '@.last.result')" = updated ]
+check "mayhem: status: the last check has a time" [ "$(jsonfilter -i "$MM/status.json" -e '@.last.at')" -gt 1700000000 ]
+check "mayhem: status: where it is served" [ "$(jsonfilter -i "$MM/status.json" -e '@.served.port')" = 8443 -a "$(jsonfilter -i "$MM/status.json" -e '@.served.path')" = /mayhem-mobile/ ]
+check "mayhem: the card holds only the copy and the last check" [ "$(ls "$MM/mnt/mayhem-mobile" | tr '\n' ' ')" = "last-check.json site " ]
+
+# The copy is checked against a list of its files kept on the flash, and served (by the
+# link in the web server's root) only while it matches
+check "mayhem: verify: the list is on the flash, not on the card" [ -s "$MM/flash/manifest" -a ! -e "$SITE/manifest" ]
+check "mayhem: verify: it has every file of the copy and its note" [ "$(wc -l < "$MM/flash/manifest")" = 7 ]
+check "mayhem: verify: with each file's md5sum and relative path" grep -q "^$(md5sum < "$SITE/index.html" | cut -d' ' -f1)[ ][ *]./index.html$" "$MM/flash/manifest"
+check "mayhem: verify: the link the web server serves the copy by is in place" [ -e "$MM/run/www/mayhem-mobile/index.html" ]
+check "mayhem: verify: status: the copy is verified" [ "$(mm status | jsonfilter -e '@.copy.verified')" = true ]
+check "mayhem: status: a card not shared without a password is not reported" [ "$(mm status | jsonfilter -e '@.card_shared_open')" = false ]
+echo 1 > "$MM/ctl/card-open"
+check "mayhem: status: a card shared with no share password is reported" [ "$(mm status | jsonfilter -e '@.card_shared_open')" = true ]
+rm -f "$MM/ctl/card-open"
+mmn verify
+check "mayhem: verify: with no card, the link is taken away" [ ! -e "$MM/run/www/mayhem-mobile" ]
+mm verify
+check "mayhem: verify: with the card back and the copy matching, it is made again" [ -e "$MM/run/www/mayhem-mobile/index.html" ]
+mm_app_sum=$(md5sum < "$SITE/build/app.js")
+mm_tree=$(cd "$SITE" && find . -type f ! -name .pirate-mayhem | sort | xargs md5sum)
+# Each damage takes the link down at once (and a repair is tried, which fails here: no
+# connection); the next check, with a connection, fetches the copy again
+mm_tamper() {
+	mm_reset
+	: > "$MM/ctl/offline"
+	eval "$2"
+	mm verify
+	# (The repair it starts: wait for it to begin, and to end. Not a fixed time.)
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+		[ -s "$MM/ctl/log" ] && break
+		sleep 1
+	done
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+		[ "$(mm status | jsonfilter -e '@.running')" = false ] && break
+		sleep 1
+	done
+	check "mayhem: verify: $1: the link is taken down" [ ! -e "$MM/run/www/mayhem-mobile" ]
+	mm_status=$(mm status)
+	check "mayhem: verify: $1: status says the copy is not verified" [ "$(echo "$mm_status" | jsonfilter -e '@.copy.verified')" = false ]
+	check "mayhem: verify: $1: and why" [ -n "$(echo "$mm_status" | jsonfilter -e '@.copy.verify_message')" ]
+	check "mayhem: verify: $1: a repair was tried at once" [ -s "$MM/ctl/log" ]
+	mm_reset
+	mm check
+	check "mayhem: verify: $1: the next check puts the copy right" [ "$(cd "$SITE" && find . -type f ! -name .pirate-mayhem | sort | xargs md5sum)" = "$mm_tree" ]
+	check "mayhem: verify: $1: and the link is back" [ -e "$MM/run/www/mayhem-mobile/index.html" ]
+	check "mayhem: verify: $1: verified again" [ "$(mm status | jsonfilter -e '@.copy.verified')" = true ]
+}
+mm_tamper "a file changed" 'echo evil >> "$SITE/build/app.js"'
+mm_tamper "a file deleted" 'rm "$SITE/assets/a.json"'
+mm_tamper "a file added" 'echo x > "$SITE/extra.txt"'
+mm_tamper "no list (a copy from before there was one)" 'rm -f "$MM/flash/manifest"'
+check "mayhem: verify: the list is written again with the repair" [ "$(wc -l < "$MM/flash/manifest")" = 7 ]
+
+# The copy is served only while nobody but the owner can write the card over the network:
+# not shared, or shared with a share password. What is on the card is served as it is when
+# asked, so a check at one moment is not enough.
+mm_reset
+echo 1 > "$MM/ctl/card-open"
+mm verify
+sleep 1
+check "mayhem: served only if the card is not open to writing: the link is taken down" [ ! -e "$MM/run/www/mayhem-mobile" ]
+mm_status=$(mm status)
+check "mayhem: ...status: not served" [ "$(echo "$mm_status" | jsonfilter -e '@.copy.served')" = false ]
+check "mayhem: ...and why" [ "$(echo "$mm_status" | jsonfilter -e '@.copy.not_served_reason')" = card_shared_open ]
+check "mayhem: ...with the reason in words" [ -n "$(echo "$mm_status" | jsonfilter -e '@.copy.verify_message' | grep 'share password')" ]
+check "mayhem: ...and it is not fetched again for that" [ ! -s "$MM/ctl/log" ]
+rm -f "$MM/ctl/card-open"
+mm verify
+check "mayhem: ...a share password set (or sharing turned off): the link is made again" [ -e "$MM/run/www/mayhem-mobile/index.html" ]
+check "mayhem: ...status: served" [ "$(mm status | jsonfilter -e '@.copy.served')" = true ]
+# A sharing change while a run holds the lock still takes the link down (always safe)
+( exec 9> "$MM/run/lock"; flock 9; exec sleep 30 ) &
+mm_hold=$!
+sleep 1
+echo 1 > "$MM/ctl/card-open"
+mm verify
+check "mayhem: a look while a run holds the lock: the card open takes the link down all the same" [ ! -e "$MM/run/www/mayhem-mobile" ]
+check "mayhem: ...and says why" [ "$(mm status | jsonfilter -e '@.copy.not_served_reason')" = card_shared_open ]
+kill "$mm_hold" 2> /dev/null
+wait "$mm_hold" 2> /dev/null
+rm -f "$MM/ctl/card-open"
+mm verify
+check "mayhem: ...and with the run gone and the card closed, the link is made again" [ -e "$MM/run/www/mayhem-mobile/index.html" ]
+# A download made with the card open to writing is not listed, so not served: someone could
+# have written a file while it was fetched, or before it was hashed. It is downloaded again
+# when the card is closed.
+echo 1 > "$MM/ctl/card-open"
+mm_site aaaa222 openup "$FILES" 84
+mm_reset
+r=$(mm update)
+check "mayhem: an update with the card open: saved" [ "$(echo "$r" | mm_res)" = updated ]
+check "mayhem: ...and not served" [ ! -e "$MM/run/www/mayhem-mobile" ]
+check "mayhem: ...and no list is written for it (it is unverified)" [ ! -e "$MM/flash/manifest" ]
+rm -f "$MM/ctl/card-open"
+mm_reset
+mm verify
+mm_idle
+check "mayhem: ...the card closed: it is downloaded again" [ -s "$MM/ctl/log" ]
+check "mayhem: ...and then listed, and served" [ -s "$MM/flash/manifest" -a -e "$MM/run/www/mayhem-mobile/index.html" ]
+# The card opens while an update runs (and is open at its end): no list either, and the link
+# is looked at after the run, so it is down
+mm_site aaaa444 during "$FILES" 86
+mm_reset
+echo sw.js > "$MM/ctl/open-during"
+r=$(mm update)
+check "mayhem: the card opened during an update: saved" [ "$(echo "$r" | mm_res)" = updated ]
+check "mayhem: ...no list written, and not served" [ ! -e "$MM/flash/manifest" -a ! -e "$MM/run/www/mayhem-mobile" ]
+rm -f "$MM/ctl/card-open"
+mm_reset
+mm verify
+mm_idle
+check "mayhem: ...the card closed: downloaded again, listed and served" [ -s "$MM/flash/manifest" -a -e "$MM/run/www/mayhem-mobile/index.html" ]
+# The card opens during a run that finds nothing new: the link is looked at at its end all the same
+mm_reset
+echo precache.json > "$MM/ctl/open-during"
+r=$(mm update)
+check "mayhem: the card opened during a run with nothing new: current" [ "$(echo "$r" | mm_res)" = current ]
+check "mayhem: ...and the link is down at its end" [ ! -e "$MM/run/www/mayhem-mobile" ]
+rm -f "$MM/ctl/card-open"
+mm_reset
+mm verify
+check "mayhem: ...served again when the card is closed (nothing to download: the copy matches its list)" [ -e "$MM/run/www/mayhem-mobile/index.html" ]
+# The list is of what was downloaded, not of what is on the card after the swap: a file
+# changed in between is not served (and is fetched again by the next check)
+mm_site aaaa333 racy "$FILES" 85
+mm_reset
+: > "$MM/ctl/tamper-new"
+r=$(mm update)
+rm -f "$MM/ctl/tamper-new"
+check "mayhem: a file changed between its download and the swap: saved" [ "$(echo "$r" | mm_res)" = updated ]
+check "mayhem: ...the list has the hash of what was downloaded" grep -q "^$(md5sum < "$MM/web/build/app.js" | cut -d' ' -f1)[ ][ *]./build/app.js$" "$MM/flash/manifest"
+check "mayhem: ...and the copy is not served" [ ! -e "$MM/run/www/mayhem-mobile" ]
+check "mayhem: ...and said not to match" [ "$(mm status | jsonfilter -e '@.copy.verified')" = false ]
+mm_reset
+mm check
+check "mayhem: ...the next check fetches it again, and it is served" [ -e "$MM/run/www/mayhem-mobile/index.html" -a "$(mm status | jsonfilter -e '@.copy.verified')" = true ]
+mm_site aaaa111 one "$FILES" 83
+mm_reset
+mm update > /dev/null
+
+# The same commit: nothing to fetch but the list
+mm_reset
+r=$(mm update)
+check "mayhem: same commit: current" [ "$(echo "$r" | mm_res)" = current ]
+check "mayhem: same commit: only the list was fetched" [ "$(wc -l < "$MM/ctl/log")" = 1 ]
+mm_reset
+r=$(mm update --force)
+check "mayhem: --force: updated" [ "$(echo "$r" | mm_res)" = updated ]
+check "mayhem: --force: fetched the files again" [ "$(wc -l < "$MM/ctl/log")" -gt 4 ]
+# A copy that was not saved whole is fetched again, though the commit is the same
+rm -f "$SITE/.pirate-mayhem"
+mm_reset
+check "mayhem: a copy without its note is fetched again" [ "$(mm update | mm_res)" = updated ]
+
+# A new commit: swapped in whole, the old copy gone
+mm_site bbbb222 two '"./","./build/app.js","./version.json","./assets/b.json","./index.html"' 84
+echo '{"b":1}' > "$MM/web/assets/b.json"
+mm_reset
+r=$(mm update)
+check "mayhem: new commit: updated" [ "$(echo "$r" | mm_res)" = updated ]
+check "mayhem: new commit: the new files are in" has "$SITE/index.html" "<html>two</html>"
+check "mayhem: new commit: and a file it added" [ -f "$SITE/assets/b.json" ]
+check "mayhem: new commit: a file it dropped is gone" [ ! -e "$SITE/assets/a.json" ]
+check "mayhem: new commit: the start page, listed as ./ and ./index.html, was fetched once" [ "$(grep -c '^index.html$' "$MM/ctl/log")" = 1 -a "$(grep -c '^$' "$MM/ctl/log")" = 0 ]
+check "mayhem: new commit: no old copy, no staging" [ ! -e "$MM/mnt/mayhem-mobile/old" -a ! -e "$MM/mnt/mayhem-mobile/new" ]
+check "mayhem: new commit: status shows it" [ "$(mm status | jsonfilter -e '@.copy.version')" = 0.9.84 ]
+
+# One file failing: the old copy stays, no staging is left
+mm_site cccc333 three "$FILES" 85
+mm_reset
+echo build/app.js > "$MM/ctl/fail"
+r=$(mm update)
+check "mayhem: a file failing: failed" [ "$(echo "$r" | mm_res)" = failed ]
+check "mayhem: a file failing: names it" [ "$(echo "$r" | jsonfilter -e '@.message')" = "could not fetch build/app.js" ]
+check "mayhem: a file failing: the old copy is as it was" has "$SITE/index.html" "<html>two</html>"
+check "mayhem: a file failing: and still the old commit" [ "$(mm_commit)" = bbbb222 ]
+check "mayhem: a file failing: no staging left" [ ! -e "$MM/mnt/mayhem-mobile/new" ]
+check "mayhem: a file failing: the last check says so" [ "$(mm status | jsonfilter -e '@.last.result')" = failed ]
+# The site changing while its files are fetched
+mm_reset
+echo '{"commit":"dddd444","files":["./"]}' > "$MM/web/precache.alt.json"
+: > "$MM/ctl/swap"
+r=$(mm update)
+check "mayhem: the site changing meanwhile: failed" [ "$(echo "$r" | mm_res)" = failed ]
+check "mayhem: the site changing meanwhile: the old copy stays" [ "$(mm_commit)" = bbbb222 -a ! -e "$MM/mnt/mayhem-mobile/new" ]
+
+# A list that can't be trusted: refused, and nothing is written
+mm_bad() {
+	mm_site "$2" bad "$3" 99
+	mm_reset
+	r=$(mm update)
+	bad_ok=0
+	if echo "$r" | jsonfilter -e '@.message' | grep -q refused &&
+		[ "$(wc -l < "$MM/ctl/log")" = 1 ] &&
+		[ "$(ls "$MM/mnt/mayhem-mobile" | tr '\n' ' ')" = "last-check.json site " ] &&
+		[ "$(mm_commit)" = bbbb222 ]; then
+		bad_ok=1
+	fi
+	check "mayhem: a list refused: $1, and nothing written" [ "$bad_ok" = 1 ]
+}
+mm_bad "a path going up (../)" eeee555 '"./","./../x.js"'
+mm_bad "a path in the middle going up (./a/../b)" eeee555 '"./","./a/../b.js"'
+mm_bad "an absolute path" eeee555 '"./","/etc/passwd"'
+mm_bad "a URL" eeee555 '"./","https://example.test/x.js"'
+mm_bad "a dot segment (./a/./b)" eeee555 '"./","./a/./b.js"'
+mm_bad "a hidden file" eeee555 '"./","./.x"'
+mm_bad "a hidden folder" eeee555 '"./","./a/.b/c.js"'
+mm_bad "a space in a name" eeee555 '"./","./a b.js"'
+mm_bad "a backslash" eeee555 '"./","./a\\b.js"'
+mm_bad "no start page" eeee555 '"./a.js"'
+mm_bad "no files" eeee555 ''
+mm_bad "a commit that is not hex" "../x" '"./"'
+mm_bad "a commit that is too short" abc '"./"'
+mm_bad "a commit of two lines, the first of them hex" 'abcd\nzz' '"./"'
+mm_bad "more than 500 files" eeee555 "\"./\",$(awk 'BEGIN { for (i = 1; i <= 500; i++) printf "%s\"./f%d.js\"", (i > 1 ? "," : ""), i }')"
+
+# Not reachable at all: offline, and check says so by its exit code, quietly
+mm_site ffff666 six "$FILES" 86
+mm_reset
+: > "$MM/ctl/offline"
+r=$(mm update)
+check "mayhem: no connection: offline" [ "$(echo "$r" | mm_res)" = offline ]
+check "mayhem: no connection: the old copy stays" [ "$(mm_commit)" = bbbb222 ]
+check "mayhem: no connection: the last check says so" [ "$(mm status | jsonfilter -e '@.last.result')" = offline ]
+mm check > "$MM/check.out"
+rc=$?
+check "mayhem: check with no connection: quiet" [ ! -s "$MM/check.out" ]
+check "mayhem: check with no connection: exits 3" [ "$rc" = 3 ]
+mm_reset
+
+# check: an update with no output, not repeated within 10 minutes of one that worked
+mm check > "$MM/check.out"
+check "mayhem: check: quiet" [ ! -s "$MM/check.out" ]
+check "mayhem: check: and the copy is new" [ "$(mm_commit)" = ffff666 ]
+: > "$MM/ctl/log"
+mm check
+check "mayhem: check: not repeated within 10 minutes of one that worked" [ ! -s "$MM/ctl/log" ]
+check "mayhem: update is never skipped like that" [ "$(mm update | mm_res)" = current ]
+sed 's/"at": *[0-9]*/"at": 1700000000/' "$MM/mnt/mayhem-mobile/last-check.json" > "$MM/last.tmp"
+cp "$MM/last.tmp" "$MM/mnt/mayhem-mobile/last-check.json"
+: > "$MM/ctl/log"
+mm check
+check "mayhem: check: made again after that" [ -s "$MM/ctl/log" ]
+
+# Limits before anything is written: the list is fetched under a 256 KB cap, and each
+# file under what is left of the 64 MB (ulimit -f counts 512-byte blocks); a file the
+# system killed for writing too much is said to be too big
+mm_site 55556666 limits "$FILES" 90
+mm_reset
+mm update > /dev/null
+check "mayhem: limits: the list is fetched with at most 256 KB" [ "$(sed -n 1p "$MM/ctl/ulimit")" = "precache.json 513" ]
+check "mayhem: limits: the first file with at most the whole 64 MB" [ "$(sed -n 2p "$MM/ctl/ulimit")" = "index.html 131073" ]
+check "mayhem: limits: the next with less (what is left)" [ "$(sed -n 3p "$MM/ctl/ulimit" | cut -d' ' -f2)" -lt 131073 ]
+mm_site 66667777 big "$FILES" 91
+mm_reset
+echo build/app.js > "$MM/ctl/toobig"
+r=$(MM_MAX=1048576 mm update)
+check "mayhem: a file killed for writing too much: failed" [ "$(echo "$r" | mm_res)" = failed ]
+check "mayhem: a file killed for writing too much: said to be too big" [ -n "$(echo "$r" | jsonfilter -e '@.message' | grep 'build/app.js is bigger')" ]
+# A card pulled out in the middle: nothing is fetched after that, nothing made, nothing recorded
+mm_site 88889999 pulled "$FILES" 92
+mm_reset
+echo build/app.js > "$MM/ctl/pull"
+mm_live=$(mm_commit)
+mm_sum=$(md5sum < "$MM/mnt/mayhem-mobile/last-check.json")
+r=$(mm update)
+check "mayhem: a card pulled out mid-update: failed" [ "$(echo "$r" | mm_res)" = failed ]
+check "mayhem: a card pulled out mid-update: says so" [ -n "$(echo "$r" | jsonfilter -e '@.message' | grep 'taken out')" ]
+check "mayhem: a card pulled out mid-update: no file fetched after it" [ -z "$(grep -e '^sw.js' -e '^version.json' "$MM/ctl/log")" ]
+check "mayhem: a card pulled out mid-update: the list not fetched again" [ "$(grep -c '^precache.json' "$MM/ctl/log")" = 1 ]
+check "mayhem: a card pulled out mid-update: nothing written after it" [ ! -e "$MM/mnt/mayhem-mobile/new/sw.js" ]
+check "mayhem: a card pulled out mid-update: not recorded on what is no longer the card" [ "$(md5sum < "$MM/mnt/mayhem-mobile/last-check.json")" = "$mm_sum" ]
+check "mayhem: a card pulled out mid-update: the copy is as it was" [ "$(mm_commit)" = "$mm_live" ]
+# Free space is looked at before each file, not only at the start
+mm_site 99990000 full "$FILES" 93
+mm_reset
+echo build/app.js > "$MM/ctl/fill"
+r=$(mm update)
+check "mayhem: the card filling up mid-update: failed, saying so" [ "$(echo "$r" | mm_res)" = failed -a -n "$(echo "$r" | jsonfilter -e '@.message' | grep 'card is full')" ]
+check "mayhem: the card filling up mid-update: no file fetched after it" [ -z "$(grep -e '^sw.js' -e '^version.json' "$MM/ctl/log")" ]
+check "mayhem: the card filling up mid-update: the staging is gone" [ ! -e "$MM/mnt/mayhem-mobile/new" ]
+mm_site ffff666 six "$FILES" 86
+mm_reset
+mm update > /dev/null
+
+# One at a time: a lock held by a live update (flock: a process that dies lets go of it)
+mkdir -p "$MM/run"
+( exec 9> "$MM/run/lock"; flock 9; exec sleep 30 ) &
+mm_pid=$!
+sleep 1
+echo "2 5" > "$MM/run/progress"
+mm_reset
+mm status > "$MM/status.json"
+check "mayhem: an update running: status says so" [ "$(jsonfilter -i "$MM/status.json" -e '@.running')" = true ]
+check "mayhem: an update running: and how far it is" [ "$(jsonfilter -i "$MM/status.json" -e '@.progress.done')" = 2 -a "$(jsonfilter -i "$MM/status.json" -e '@.progress.total')" = 5 ]
+r=$(mm update)
+check "mayhem: an update running: another is refused" [ "$(echo "$r" | mm_res)" = busy ]
+check "mayhem: an update running: start refuses" [ "$(mm start | jsonfilter -e '@.error')" = "an update is running already" ]
+mm check
+check "mayhem: an update running: nothing is fetched, by it or by check" [ ! -s "$MM/ctl/log" ]
+kill "$mm_pid" 2> /dev/null
+wait "$mm_pid" 2> /dev/null
+# A shared lock for a moment (what a look at "running" takes) does not make a run busy:
+# it tries again after a second
+( exec 8< "$MM/run/lock"; flock -s 8; sleep 0.5 ) &
+sleep 0.2
+check "mayhem: a look at the lock, for a moment, does not make an update busy" [ "$(mm update | mm_res)" = current ]
+wait
+check "mayhem: a lock whose process is gone does not hold it" [ "$(mm update | mm_res)" = current ]
+check "mayhem: the progress is put away" [ ! -e "$MM/run/progress" ]
+
+# start: an update in the background, which the call does not wait for
+mm_site 11112222 seven "$FILES" 87
+mm_reset
+# shellcheck disable=SC3023
+r=$( ( exec 1000> "$MM/fd1000"; mm start ) )
+check "mayhem: start: started" [ "$(echo "$r" | jsonfilter -e '@.started')" = true ]
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+	sleep 1
+	[ "$(mm_commit)" = 11112222 ] && break
+done
+# (and is done: the swap is not the end of it)
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+	[ "$(mm status | jsonfilter -e '@.running')" = false ] && break
+	sleep 1
+done
+check "mayhem: start: the update ran" [ "$(mm_commit)" = 11112222 ]
+check "mayhem: start: the background update holds nothing of the caller's (procd's lock, on fd 1000)" [ -s "$MM/ctl/fds" -a -z "$(grep -w 1000 "$MM/ctl/fds")" ]
+
+# What the network coming up does: nothing for the LAN, a check for another interface
+rm -f "$MM/mnt/mayhem-mobile/last-check.json"
+mm_site 33334444 eight "$FILES" 88
+mm_reset
+cp "$MM/proc/mounts.card" "$MM/proc/mounts"
+mmenv env ACTION=ifup INTERFACE=lan PIRATE_MAYHEM_DELAY=0 PIRATE_CERT_DIR="$MM/cert-hp" PIRATE_CERT_RUN="$MM/run-hp" PIRATE_HTTPS_INIT=/bin/true sh /etc/hotplug.d/iface/40-pirate-mayhem
+mmenv env ACTION=ifdown INTERFACE=wan PIRATE_MAYHEM_DELAY=0 PIRATE_CERT_DIR="$MM/cert-hp" PIRATE_CERT_RUN="$MM/run-hp" PIRATE_HTTPS_INIT=/bin/true sh /etc/hotplug.d/iface/40-pirate-mayhem
+sleep 2
+check "mayhem: hotplug: nothing for the LAN coming up, or an interface going down" [ ! -s "$MM/ctl/log" ]
+mmenv env ACTION=ifup INTERFACE=wan PIRATE_MAYHEM_DELAY=0 PIRATE_CERT_DIR="$MM/cert-hp" PIRATE_CERT_RUN="$MM/run-hp" PIRATE_HTTPS_INIT=/bin/true sh /etc/hotplug.d/iface/40-pirate-mayhem
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ "$(mm_commit)" = 33334444 ] && break
+	sleep 1
+done
+check "mayhem: hotplug: an interface coming up brings a check" [ "$(mm_commit)" = 33334444 ]
+# A card put in: the copy is looked at, and the link made (nothing for other events)
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+	[ "$(mm status | jsonfilter -e '@.running')" = false ] && break
+	sleep 1
+done
+rm -f "$MM/run/www/mayhem-mobile"
+mmenv env ACTION=change PIRATE_MAYHEM_DELAY=0 sh /etc/hotplug.d/block/30-pirate-mayhem
+sleep 2
+check "mayhem: block hotplug: nothing for a change" [ ! -e "$MM/run/www/mayhem-mobile" ]
+mmenv env ACTION=add PIRATE_MAYHEM_DELAY=0 sh /etc/hotplug.d/block/30-pirate-mayhem
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -e "$MM/run/www/mayhem-mobile/index.html" ] && break
+	sleep 1
+done
+check "mayhem: block hotplug: a card put in: the copy is looked at and the link made" [ -e "$MM/run/www/mayhem-mobile/index.html" ]
+
+# The rpcd plugins and their ACLs
+for p in pirate.mayhem pirate.cert; do
+	sh "/usr/libexec/rpcd/$p" list > "$MM/list.json"
+	check "mayhem: $p: list is valid JSON" jsonfilter -i "$MM/list.json" -e '@.status' -q
+done
+sh /usr/libexec/rpcd/pirate.mayhem list > "$MM/list.json"
+check "mayhem: pirate.mayhem offers update as well" jsonfilter -i "$MM/list.json" -e '@.update' -q
+check "mayhem: ACL is valid JSON" jsonfilter -i /usr/share/rpcd/acl.d/pirate-mayhem.json -e '@' -q
+check "mayhem: cert ACL is valid JSON" jsonfilter -i /usr/share/rpcd/acl.d/pirate-cert.json -e '@' -q
+check "mayhem: status is a reading" [ "$(jsonfilter -i /usr/share/rpcd/acl.d/pirate-mayhem.json -e '@["pirate-mayhem"].read.ubus["pirate.mayhem"][*]')" = status ]
+check "mayhem: update is a write" [ "$(jsonfilter -i /usr/share/rpcd/acl.d/pirate-mayhem.json -e '@["pirate-mayhem"].write.ubus["pirate.mayhem"][*]')" = update ]
+check "mayhem: the page can ask for the update" grep -q 'call("pirate.mayhem", "update"' /www/app.js
+
+# First boot: the instance on 8443, the router's own pages on HTTP only, cron
+if [ -e /etc/config/uhttpd ]; then
+	mmcert=$MM/cert
+	# As an earlier version left it: an instance of uhttpd in UCI, and the old daily cron line
+	uci set uhttpd.mayhem=uhttpd
+	uci add_list uhttpd.mayhem.listen_https='0.0.0.0:8443'
+	uci -q add_list uhttpd.main.listen_https='0.0.0.0:443'
+	uci commit uhttpd
+	touch /etc/crontabs/root
+	echo '41 4 * * * /usr/sbin/pirate-cert ensure > /dev/null 2>&1' >> /etc/crontabs/root
+	mkdir -p "$mmcert"
+	echo router.example.com > "$mmcert/domain"
+	[ -z "$(uci -q get dhcp.lan)" ] || uci add_list dhcp.lan.interface_name=router.example.com
+	PIRATE_CERT_DIR="$mmcert" sh /etc/uci-defaults/97-pirate-mayhem > /dev/null 2>&1
+	check "mayhem: first boot, run twice: exits cleanly" sh -c "PIRATE_CERT_DIR='$mmcert' sh /etc/uci-defaults/97-pirate-mayhem > /dev/null 2>&1"
+	check "mayhem: first boot: the server is no uhttpd instance in UCI (an earlier one is taken out)" [ -z "$(uci -q get uhttpd.mayhem)" ]
+	check "mayhem: first boot: the server is enabled" [ -e /etc/rc.d/S51pirate-mayhem ]
+	if [ -n "$(uci -q get dhcp.lan)" ]; then
+		check "mayhem: first boot, twice: the router's DNS has mayhem.lan, once" [ "$(uci -q get dhcp.lan.interface_name | tr ' ' '\n' | grep -cx mayhem.lan)" = 1 ]
+		check "mayhem: first boot: the bare domain an earlier version answered is not the router's any more" [ "$(uci -q get dhcp.lan.interface_name | tr ' ' '\n' | grep -cx router.example.com)" = 0 ]
+	fi
+	rm -f "$mmcert/domain"
+	check "mayhem: first boot: the router's own pages are HTTP only" [ -z "$(uci -q get uhttpd.main.listen_https)" -a -n "$(uci -q get uhttpd.main.listen_http)" ]
+	check "mayhem: first boot, twice: one cron line for the check" [ "$(grep -c 'pirate-mayhem check' /etc/crontabs/root)" = 1 ]
+	check "mayhem: first boot, twice: one cron line for the certificate, renewing" [ "$(grep -c 'pirate-cert renew' /etc/crontabs/root)" = 1 ]
+	check "mayhem: first boot: the old daily line (ensure) is gone" [ "$(grep -c 'pirate-cert ensure' /etc/crontabs/root)" = 0 ]
+	check "mayhem: cron: every 6 hours, at an odd minute" [ "$(sed -n 's/^\([0-9]*\) \*\/6 \* \* \* \/usr\/sbin\/pirate-mayhem check.*/\1/p' /etc/crontabs/root | awk '{ print $1 % 2 }')" = 1 ]
+else
+	echo "skip - mayhem: first boot: no /etc/config/uhttpd in this rootfs"
+fi
+
+# pirate-cert: the router's own certificate, with openssl; skipped without it
+if command -v openssl > /dev/null 2>&1; then
+	CD=$MM/cert2
+	cat > "$MM/bin/uhttpd-init" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$MM_CTL/uhttpd"
+EOF
+	chmod 755 "$MM/bin/uhttpd-init"
+	pc() { env PIRATE_NSLOOKUP=false PIRATE_CERT_DIR="$CD" PIRATE_HTTPS_INIT="$MM/bin/uhttpd-init" MM_CTL="$MM/ctl" pirate-cert "$@"; }
+	rm -f "$MM/ctl/uhttpd"
+	check "cert: ensure succeeds" pc ensure
+	check "cert: ensure makes a certificate and a key" [ -s "$CD/server.crt" -a -s "$CD/server.key" ]
+	check "cert: the key is readable by root only" [ -n "$(find "$CD/server.key" -perm 0600)" ]
+	check "cert: it reloads the HTTPS service, having made one" [ "$(cat "$MM/ctl/uhttpd" 2> /dev/null)" = reload ]
+	check "cert: an EC P-256 key" sh -c "openssl ec -in '$CD/server.key' -noout -text 2> /dev/null | grep -q prime256v1"
+	check "cert: for a server" sh -c "openssl x509 -in '$CD/server.crt' -noout -ext extendedKeyUsage | grep -q 'TLS Web Server Authentication'"
+	check "cert: good for more than 800 days" openssl x509 -in "$CD/server.crt" -noout -checkend $((800 * 86400))
+	check "cert: and not for 830" sh -c "! openssl x509 -in '$CD/server.crt' -noout -checkend $((830 * 86400)) > /dev/null"
+	pc status > "$MM/cert.json"
+	check "cert: status: self-signed" [ "$(jsonfilter -i "$MM/cert.json" -e '@.kind')" = self-signed ]
+	jsonfilter -i "$MM/cert.json" -e '@.names[*]' > "$MM/cert.names"
+	check "cert: status: for mayhem.lan, the app's own name, and no other (not the router's address or name)" [ "$(cat "$MM/cert.names")" = mayhem.lan ]
+	check "cert: status: the name the app is opened at" [ "$(jsonfilter -i "$MM/cert.json" -e '@.mayhem_host')" = mayhem.lan ]
+	check "cert: status: when it runs out" sh -c "jsonfilter -i '$MM/cert.json' -e '@.not_after' | grep -qE '^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z\$'"
+	before=$(md5sum < "$CD/server.crt")
+	rm -f "$MM/ctl/uhttpd"
+	pc ensure
+	check "cert: ensure leaves a good certificate alone" [ "$(md5sum < "$CD/server.crt")" = "$before" ]
+	check "cert: and does not reload the HTTPS service for it" [ ! -e "$MM/ctl/uhttpd" ]
+	# One that runs out within 30 days is made again
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 10 -subj /CN=short \
+		-keyout "$CD/server.key" -out "$CD/server.crt" > /dev/null 2>&1
+	pc ensure
+	check "cert: ensure makes a new one when it runs out within 30 days" openssl x509 -in "$CD/server.crt" -noout -checkend $((800 * 86400))
+	check "cert: and reloads the HTTPS service for it" [ "$(cat "$MM/ctl/uhttpd" 2> /dev/null)" = reload ]
+	# At boot, the server is not running: nothing to reload
+	rm -f "$CD/server.crt" "$CD/server.key" "$MM/ctl/uhttpd"
+	pc ensure --no-reload
+	check "cert: ensure --no-reload makes one" [ -s "$CD/server.crt" ]
+	check "cert: ensure --no-reload does not reload" [ ! -e "$MM/ctl/uhttpd" ]
+	# A certificate of another kind is its own tool's to renew
+	echo other > "$CD/kind"
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 10 -subj /CN=short \
+		-keyout "$CD/server.key" -out "$CD/server.crt" > /dev/null 2>&1
+	before=$(md5sum < "$CD/server.crt")
+	pc ensure
+	check "cert: ensure leaves a certificate of another kind alone" [ "$(md5sum < "$CD/server.crt")" = "$before" ]
+	check "cert: status: names the other kind" [ "$(pc status | jsonfilter -e '@.kind')" = other ]
+	if [ -e /etc/config/uhttpd ]; then
+		check "cert: first boot made one too" [ -s "$MM/cert/server.crt" ]
+	fi
+else
+	echo "skip - cert: no openssl in this rootfs (the package depends on openssl-util): the certificate is not tested"
+fi
+# A domain, and a Let's Encrypt certificate for it (Cloudflare DNS-01, uacme).
+# Stand-ins: Cloudflare's API (uclient-fetch, serving fixtures; it logs what is
+# asked, and notes a LEAK if the token is in an argument other than the
+# Authorization header), uacme, nslookup, and the init scripts that are
+# reloaded. Nothing touches the internet, or the live certificate.
+PC=$MM/pc
+mkdir -p "$PC/bin" "$PC/ctl" "$PC/run"
+SECRET=tok_Abc123_secret-TEST
+ZID=0123456789abcdef0123456789abcdef
+cat > "$PC/bin/cf-fetch" <<'EOF'
+#!/bin/sh
+method=GET
+body=
+url=
+hdr=
+for a in "$@"; do
+	case "$a" in
+	--method=*) method=${a#--method=} ;;
+	--body-data=*) body=${a#--body-data=} ;;
+	--header=Authorization:*) hdr=${a#--header=Authorization: Bearer } ;;
+	http*) url=$a ;;
+	esac
+	case "$a" in
+	*"$CF_SECRET"*) [ "$a" = "--header=Authorization: Bearer $CF_SECRET" ] || echo LEAK >> "$PC_CTL/log" ;;
+	esac
+done
+path=${url#"$PIRATE_CF_API"}
+echo "$method $path $body" >> "$PC_CTL/log"
+[ -e "$PC_CTL/tls" ] && exit 5
+[ "$hdr" = "$CF_SECRET" ] || exit 8
+ZID=0123456789abcdef0123456789abcdef
+case "$method $path" in
+"GET /user/tokens/verify")
+	if [ -e "$PC_CTL/failmsg" ]; then
+		echo '{"success":false,"errors":[{"code":10000,"message":"Authentication error"}]}'
+	elif [ -e "$PC_CTL/inactive" ]; then
+		echo '{"success":true,"result":{"status":"disabled"}}'
+	else
+		echo '{"success":true,"result":{"status":"active"}}'
+	fi ;;
+"GET /zones?name="*)
+	[ -e "$PC_CTL/zones403" ] && exit 8
+	if [ "$path" = "/zones?name=example.com" ] && [ ! -e "$PC_CTL/nozones" ]; then
+		echo "{\"success\":true,\"result\":[{\"id\":\"$ZID\",\"name\":\"example.com\"}]}"
+	else
+		echo '{"success":true,"result":[]}'
+	fi ;;
+"GET /zones/$ZID/dns_records?"*)
+	[ -e "$PC_CTL/nodns" ] && exit 8
+	if [ -f "$PC_CTL/records.json" ]; then cat "$PC_CTL/records.json"; else echo '{"success":true,"result":[]}'; fi ;;
+"POST /zones/$ZID/dns_records") echo '{"success":true,"result":{"id":"rec123"}}' ;;
+"DELETE /zones/$ZID/dns_records/"*) echo "{\"success\":true,\"result\":{\"id\":\"${path##*/}\"}}" ;;
+*) exit 8 ;;
+esac
+EOF
+# uacme: exit status from ctl/uacme-rc (0 if none), a line for stderr from ctl/uacme-err
+cat > "$PC/bin/uacme" <<'EOF'
+#!/bin/sh
+conf=
+staging=
+verb=
+dom=
+{ ls "/proc/$PPID/fd" 2> /dev/null | tr '\n' ' '; echo; } >> "$PC_CTL/uacme.fds"
+while [ $# -gt 0 ]; do
+	case "$1" in
+	-c) conf=$2; shift ;;
+	-s) staging=" staging" ;;
+	-t | -b | -h) shift ;;
+	-y) ;;
+	new | issue) verb=$1; dom=$2; break ;;
+	esac
+	shift
+done
+echo "$verb $dom$staging $conf" >> "$PC_CTL/uacme.log"
+case "$verb" in
+new)
+	mkdir -p "$conf/private"
+	echo account > "$conf/private/key.pem"
+	exit 0 ;;
+issue)
+	rc=$(cat "$PC_CTL/uacme-rc" 2> /dev/null || echo 0)
+	if [ "$rc" = 0 ]; then
+		mkdir -p "$conf/$dom" "$conf/private/$dom"
+		cp "$PC_LE/le.crt" "$conf/$dom/cert.pem"
+		cp "$PC_LE/le.key" "$conf/private/$dom/key.pem"
+	fi
+	[ "$rc" != 2 ] || cat "$PC_CTL/uacme-err" >&2
+	exit "$rc" ;;
+esac
+exit 2
+EOF
+cat > "$PC/bin/nslookup" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$PC_CTL/nslookup.log"
+case "$1" in
+-type=NS) printf 'example.com\tnameserver = ns1.example.net.\n' ;;
+-type=TXT) [ -e "$PC_CTL/ns-has" ] && printf '%s\ttext = "%s"\n' "$2" "$PC_AUTH" ;;
+*)
+	# a name asked of the router's own DNS: answered as ctl/dns-answer says, or not
+	if [ -s "$PC_CTL/dns-answer" ]; then
+		printf 'Server:\t\t%s\nAddress:\t%s:53\n\nName:\t%s\nAddress: %s\n' "$2" "$2" "$1" "$(cat "$PC_CTL/dns-answer")"
+	else
+		printf "Server:\t\t%s\nAddress:\t%s:53\n\n** server can't find %s: NXDOMAIN\n\n" "$2" "$2" "$1"
+		exit 1
+	fi ;;
+esac
+exit 0
+EOF
+# A reload, noted
+cat > "$PC/bin/reload" <<'EOF'
+#!/bin/sh
+echo "$0 $*" >> "$PC_CTL/reloads"
+EOF
+# openssl that finds one certificate run out: the file ends with "# EXPIRED"
+cat > "$PC/bin/openssl-wrap" <<'EOF'
+#!/bin/sh
+case "$*" in
+*-checkend*)
+	for a in "$@"; do f=$a; done
+	grep -q '^# EXPIRED' "$f" 2> /dev/null && exit 1 ;;
+esac
+exec openssl "$@"
+EOF
+# openssl that notes what it is asked
+cat > "$PC/bin/openssl-count" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$PC_CTL/openssl.log"
+exec openssl "$@"
+EOF
+# Stands in for pirate-cert in front of the rpcd plugin: what it was given
+cat > "$PC/bin/tool" <<'EOF'
+#!/bin/sh
+echo "ARGS: $*" >> "$PC_CTL/tool.log"
+if [ "$1" = set ]; then cat >> "$PC_CTL/tool.log"; fi
+echo '{}'
+EOF
+chmod 755 "$PC/bin/"*
+# What uacme "issues": a real certificate if there is openssl (named as Let's Encrypt's are)
+PC_LE=$PC/le
+mkdir -p "$PC_LE"
+if command -v openssl > /dev/null 2>&1; then
+	openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 90 -subj "/O=Let's Encrypt/CN=mayhem.router.example.com" \
+		-addext "subjectAltName=DNS:mayhem.router.example.com" -keyout "$PC_LE/le.key" -out "$PC_LE/le.crt" > /dev/null 2>&1
+else
+	echo cert > "$PC_LE/le.crt"
+	echo key > "$PC_LE/le.key"
+fi
+pcenv() {
+	env PATH="$PC/bin:$PATH" PIRATE_CERT_DIR="$PC/cert" PIRATE_CERT_RUN="$PC/run" PIRATE_HTTPS_INIT="$PC/bin/reload" \
+		PIRATE_DNSMASQ_INIT="$PC/bin/reload" PIRATE_CERT_FETCH="$PC/bin/cf-fetch" PIRATE_UACME="$PC/bin/uacme" \
+		PIRATE_CERT_HOOK="/usr/libexec/pirate-cert-hook" PIRATE_CF_API=https://api.example.test/v4 \
+		CF_SECRET="$SECRET" PC_CTL="$PC/ctl" PC_LE="$PC_LE" PC_AUTH=AUTHVALUE \
+		PIRATE_NSLOOKUP="$PC/bin/nslookup" PIRATE_CERT_DNS_TTL=0 \
+		PIRATE_CERT_TRIES=2 PIRATE_CERT_POLL=0 PIRATE_CERT_FALLBACK=0 "$@"
+}
+pc2() { pcenv pirate-cert "$@"; }
+# pc_set <domain> <token> <zone>: the token on standard input, as the plugin gives it
+pc_set() { printf 'token=%s\nzone=%s\n' "$2" "$3" | pc2 set "$1"; }
+pc_reset() { rm -f "$PC/ctl/log" "$PC/ctl/uacme.log" "$PC/ctl/reloads" "$PC/ctl/nslookup.log" "$PC/ctl/records.json" "$PC/ctl/nozones" "$PC/ctl/zones403" "$PC/ctl/tls" "$PC/ctl/dns-answer" "$PC/ctl/openssl.log" "$PC/ctl/nodns" "$PC/ctl/inactive" "$PC/ctl/failmsg" "$PC/ctl/uacme-rc" "$PC/ctl/ns-has"; }
+pc_err() { jsonfilter -e '@.error'; }
+mm_dns=0
+[ -z "$(uci -q get dhcp.lan)" ] || mm_dns=1
+# (the entries this tool makes: not mayhem.lan, which the package's first boot adds)
+pc_names() { uci -q get dhcp.lan.interface_name | tr ' ' '\n' | grep -vx 'mayhem.lan' | tr '\n' ' ' | sed 's/ $//'; }
+have_ssl() { command -v openssl > /dev/null 2>&1; }
+rm -rf "$PC/cert"
+pc_reset
+if [ "$mm_dns" = 1 ]; then
+	uci -q del_list dhcp.lan.interface_name=mayhem.lan
+	uci add_list dhcp.lan.interface_name=mayhem.lan
+fi
+
+# The name the app is opened at, and whether the router's own DNS answers it
+r=$(pc2 status)
+check "letsencrypt: status: with no domain the app is opened at mayhem.lan" [ "$(echo "$r" | jsonfilter -e '@.mayhem_host')" = mayhem.lan ]
+check "letsencrypt: status: a router DNS that does not answer it is said" [ "$(echo "$r" | jsonfilter -e '@.dns_ok')" = false ]
+echo 192.168.8.1 > "$PC/ctl/dns-answer"
+check "letsencrypt: status: a LAN address is the router answering" [ "$(pc2 status | jsonfilter -e '@.dns_ok')" = true ]
+echo 1.2.3.4 > "$PC/ctl/dns-answer"
+check "letsencrypt: status: a public address is not" [ "$(pc2 status | jsonfilter -e '@.dns_ok')" = false ]
+rm -f "$PC/ctl/dns-answer"
+# The router's DNS is asked once a minute, not for every status (and by the stand-in, not a real server)
+echo 192.168.8.1 > "$PC/ctl/dns-answer"
+rm -f "$PC/ctl/nslookup.log" "$PC/run/dns.cache"
+pcenv env PIRATE_CERT_DNS_TTL=60 pirate-cert status > /dev/null
+pcenv env PIRATE_CERT_DNS_TTL=60 pirate-cert status > /dev/null
+check "letsencrypt: status: the router's DNS is asked once for two statuses" [ "$(grep -vc '^-type=' "$PC/ctl/nslookup.log")" = 1 ]
+rm -f "$PC/ctl/dns-answer" "$PC/run/dns.cache"
+
+# Domains that are refused, before anything is asked of Cloudflare
+for d in example 1.2.3.4 '*.example.com' -a.example.com a-.example.com 'exa mple.com' example.com. a..example.com ex_ample.com; do
+	r=$(pc_set "$d" "$SECRET" "")
+	check "letsencrypt: set refuses the domain '$d'" [ "$(echo "$r" | pc_err)" = "enter a domain name such as example.com" ]
+done
+long=$(awk 'BEGIN { for (i = 0; i < 26; i++) printf "abcdefghi."; print "com" }')
+r=$(pc_set "$long" "$SECRET" "")
+check "letsencrypt: set refuses a name over 253 characters" [ "$(echo "$r" | pc_err)" = "enter a domain name such as example.com" ]
+check "letsencrypt: nothing was asked of Cloudflare, and nothing saved" [ ! -s "$PC/ctl/log" -a ! -e "$PC/cert/domain" -a ! -e "$PC/cert/cloudflare" ]
+r=$(pc_set router.example.com "" "")
+check "letsencrypt: set with no token and none saved says so" [ "$(echo "$r" | pc_err)" = "enter the Cloudflare API token" ]
+r=$(pc_set router.example.com "bad token!" "")
+check "letsencrypt: set refuses a token that is not one" [ -n "$(echo "$r" | pc_err)" ]
+r=$(pc_set router.example.com "$SECRET" "nothex")
+check "letsencrypt: set refuses a Zone ID that is not one" [ -n "$(echo "$r" | pc_err | grep 'Zone ID')" ]
+r=$(pc_set router.example.com wrong_token_value "")
+check "letsencrypt: a token Cloudflare does not accept: said so, in words" [ -n "$(echo "$r" | pc_err | grep 'did not accept the token')" ]
+check "letsencrypt: and not saved" [ ! -e "$PC/cert/cloudflare" -a ! -e "$PC/cert/domain" ]
+: > "$PC/ctl/failmsg"
+r=$(pc_set router.example.com "$SECRET" "")
+check "letsencrypt: Cloudflare's own message is passed on" [ "$(echo "$r" | pc_err)" = "Cloudflare said: Authentication error" ]
+pc_reset
+: > "$PC/ctl/inactive"
+r=$(pc_set router.example.com "$SECRET" "")
+check "letsencrypt: a token that is not active is refused" [ -n "$(echo "$r" | pc_err | grep 'not active')" ]
+pc_reset
+: > "$PC/ctl/nozones"
+r=$(pc_set router.example.com "$SECRET" "")
+check "letsencrypt: an empty answer to the zone lookup (a token that may not read zones) says what to do" [ -n "$(echo "$r" | pc_err | grep 'Zone, Zone, Read' | grep 'Zone ID')" ]
+check "letsencrypt: and does not say there is no such zone" [ -z "$(echo "$r" | pc_err | grep 'no zone for example.com\.' )" ]
+pc_reset
+: > "$PC/ctl/zones403"
+r=$(pc_set router.example.com "$SECRET" "")
+check "letsencrypt: a zone lookup refused outright says the same" [ -n "$(echo "$r" | pc_err | grep 'Zone, Zone, Read' | grep 'Zone ID')" ]
+pc_reset
+: > "$PC/ctl/tls"
+r=$(pc_set router.example.com "$SECRET" "")
+check "letsencrypt: a TLS failure is not reported as a refused token" [ -n "$(echo "$r" | pc_err | grep 'clock')" -a -z "$(echo "$r" | pc_err | grep 'did not accept')" ]
+pc_reset
+: > "$PC/ctl/nodns"
+r=$(pc_set router.example.com "$SECRET" "$ZID")
+check "letsencrypt: a token that cannot edit the zone's DNS says what it needs" [ -n "$(echo "$r" | pc_err | grep 'Zone, DNS, Edit')" ]
+pc_reset
+check "letsencrypt: the failures saved nothing" [ ! -e "$PC/cert/cloudflare" -a ! -e "$PC/cert/domain" ]
+
+# set: the domain (any case), the token (0600), the zone found by walking up the name
+r=$(pc_set Router.Example.COM "$SECRET" "")
+check "letsencrypt: set works" [ "$(echo "$r" | jsonfilter -e '@.ok')" = true ]
+check "letsencrypt: the domain is saved in lower case" [ "$(cat "$PC/cert/domain")" = router.example.com ]
+check "letsencrypt: status: the app is opened at mayhem.<domain> now" [ "$(pc2 status | jsonfilter -e '@.mayhem_host')" = mayhem.router.example.com ]
+if have_ssl; then
+	check "letsencrypt: the router's own certificate is made again with the new name, so there is no mismatch before Let's Encrypt's" [ "$(pc2 status | jsonfilter -e '@.names[*]' | tr '\n' ' ')" = "mayhem.lan mayhem.router.example.com " ]
+fi
+check "letsencrypt: the zone was found by walking up the name from mayhem.<domain>" [ "$(grep -c '^GET /zones?name=' "$PC/ctl/log")" = 3 ]
+check "letsencrypt: the token file is 0600" [ -n "$(find "$PC/cert/cloudflare" -perm 0600)" ]
+check "letsencrypt: it holds the token and the zone" [ "$(sed -n 's/^token=//p' "$PC/cert/cloudflare")" = "$SECRET" -a "$(sed -n 's/^zone=//p' "$PC/cert/cloudflare")" = "$ZID" ]
+check "letsencrypt: Cloudflare was asked nothing it should not be" [ -z "$(grep -v '^GET ' "$PC/ctl/log")" ]
+if [ "$mm_dns" = 1 ]; then
+	check "letsencrypt: the router's DNS has mayhem.<domain>, once, and not the bare domain" [ "$(pc_names)" = "mayhem.router.example.com" ]
+	check "letsencrypt: and was reloaded" [ -s "$PC/ctl/reloads" ]
+else
+	echo "skip - letsencrypt: no dhcp.lan in this rootfs: the DNS entry is not tested"
+fi
+pc2 status > "$PC/status.json"
+check "letsencrypt: status: the domain, provider, token and zone set" [ "$(jsonfilter -i "$PC/status.json" -e '@.domain')" = router.example.com -a "$(jsonfilter -i "$PC/status.json" -e '@.provider')" = cloudflare -a "$(jsonfilter -i "$PC/status.json" -e '@.token_set')" = true -a "$(jsonfilter -i "$PC/status.json" -e '@.zone_set')" = true ]
+check "letsencrypt: status: no account yet, nothing running" [ "$(jsonfilter -i "$PC/status.json" -e '@.account')" = false -a "$(jsonfilter -i "$PC/status.json" -e '@.running')" = false ]
+# set with an empty token keeps the one saved; another domain swaps the entry (and an
+# earlier version's entry for the bare domain goes with the old one)
+[ "$mm_dns" = 0 ] || uci add_list dhcp.lan.interface_name=router.example.com
+r=$(pc_set other.example.com "" "")
+check "letsencrypt: an empty token keeps the saved one" [ "$(echo "$r" | jsonfilter -e '@.ok')" = true -a "$(sed -n 's/^token=//p' "$PC/cert/cloudflare")" = "$SECRET" ]
+check "letsencrypt: another domain replaces the first" [ "$(cat "$PC/cert/domain")" = other.example.com ]
+if [ "$mm_dns" = 1 ]; then
+	check "letsencrypt: and the DNS entry is swapped, only ours" [ "$(pc_names)" = "mayhem.other.example.com" ]
+fi
+# A Zone ID given is used as it is (the lookup is refused for a token that has only DNS: Edit)
+: > "$PC/ctl/nozones"
+r=$(pc_set router.example.com "" "$ZID")
+check "letsencrypt: a Zone ID given needs no zone lookup" [ "$(echo "$r" | jsonfilter -e '@.ok')" = true ]
+pc_reset
+# Nothing secret in any reply, file or log
+r=$(pc_set router.example.com "$SECRET" "")
+pc2 status > "$PC/status.json"
+check "letsencrypt: the token is not in a reply" [ -z "$(echo "$r$(cat "$PC/status.json")" | grep "$SECRET")" ]
+check "letsencrypt: Cloudflare was called with it only in the Authorization header" [ -z "$(grep LEAK "$PC/ctl/log")" ]
+check "letsencrypt: the token is in no file but its own" [ "$(grep -rl "$SECRET" "$PC/cert" | tr '\n' ' ')" = "$PC/cert/cloudflare " ]
+check "letsencrypt: nor in what Cloudflare was asked" [ -z "$(grep "$SECRET" "$PC/ctl/log")" ]
+
+# issue: the terms must be accepted; the account once for each server; no email
+pc_reset
+r=$(pc2 issue)
+check "letsencrypt: issue without --accept-terms is refused" [ -n "$(echo "$r" | pc_err | grep 'Subscriber Agreement')" ]
+check "letsencrypt: and nothing was tried" [ ! -e "$PC/ctl/uacme.log" ]
+r=$(pc2 start)
+check "letsencrypt: start without the terms is refused too" [ -n "$(echo "$r" | pc_err | grep 'Subscriber Agreement')" ]
+cp "$PC_LE/le.crt" "$PC/other.crt"
+r=$(pc2 issue --accept-terms)
+check "letsencrypt: issue (uacme exits 0): issued" [ "$(echo "$r" | jsonfilter -e '@.result')" = issued ]
+check "letsencrypt: the account was made first, then the certificate asked for, under the hook" [ "$(sed 's/ .*//' "$PC/ctl/uacme.log" | tr '\n' ' ')" = "new issue " ]
+check "letsencrypt: for the domain, on the real server" [ "$(sed -n 2p "$PC/ctl/uacme.log")" = "issue mayhem.router.example.com $PC/cert/acme" ]
+check "letsencrypt: installed: the chain and key are the ones uhttpd reads" [ -n "$(cmp "$PC/cert/server.crt" "$PC_LE/le.crt" && cmp "$PC/cert/server.key" "$PC_LE/le.key" && echo same)" ]
+check "letsencrypt: the key is 0600" [ -n "$(find "$PC/cert/server.key" -perm 0600)" ]
+check "letsencrypt: the kind is letsencrypt" [ "$(cat "$PC/cert/kind")" = letsencrypt ]
+check "letsencrypt: the HTTPS service was reloaded" [ -s "$PC/ctl/reloads" ]
+check "letsencrypt: last.json records it" [ "$(jsonfilter -i "$PC/cert/last.json" -e '@.result')" = issued -a "$(jsonfilter -i "$PC/cert/last.json" -e '@.staging')" = false ]
+check "letsencrypt: nothing is running after" [ "$(pc2 status | jsonfilter -e '@.running')" = false ]
+pc2 status > "$PC/status.json"
+check "letsencrypt: status: an account now, and the last run" [ "$(jsonfilter -i "$PC/status.json" -e '@.account')" = true -a "$(jsonfilter -i "$PC/status.json" -e '@.last.result')" = issued -a "$(jsonfilter -i "$PC/status.json" -e '@.last.staging')" = false ]
+check "letsencrypt: status: the kind" [ "$(jsonfilter -i "$PC/status.json" -e '@.kind')" = letsencrypt ]
+if have_ssl; then
+	check "letsencrypt: status: trusted, for the domain" [ "$(jsonfilter -i "$PC/status.json" -e '@.trusted')" = true ]
+	check "letsencrypt: status: the name, the issuer, the days left" [ "$(jsonfilter -i "$PC/status.json" -e '@.names[*]')" = mayhem.router.example.com -a "$(jsonfilter -i "$PC/status.json" -e '@.issuer')" = "Let's Encrypt" -a "$(jsonfilter -i "$PC/status.json" -e '@.days_left')" -ge 88 ]
+	# Reading the certificate takes openssl several times: once, then not again until it changes
+	rm -f "$PC/run/cert.cache"
+	: > "$PC/ctl/openssl.log"
+	pcenv env PIRATE_OPENSSL="$PC/bin/openssl-count" pirate-cert status > /dev/null
+	pc_n1=$(wc -l < "$PC/ctl/openssl.log")
+	pcenv env PIRATE_OPENSSL="$PC/bin/openssl-count" pirate-cert status > /dev/null
+	check "letsencrypt: status reads the certificate with openssl the first time" [ "$pc_n1" -ge 3 ]
+	check "letsencrypt: and not the next (it is kept until the certificate changes)" [ "$(wc -l < "$PC/ctl/openssl.log")" = "$pc_n1" ]
+	cp "$PC/cert/server.crt" "$PC/cert/server.crt.keep"
+	echo '# changed' >> "$PC/cert/server.crt"
+	pcenv env PIRATE_OPENSSL="$PC/bin/openssl-count" pirate-cert status > /dev/null
+	check "letsencrypt: and again when the certificate has changed" [ "$(wc -l < "$PC/ctl/openssl.log")" -gt "$pc_n1" ]
+	cp "$PC/cert/server.crt.keep" "$PC/cert/server.crt"
+	rm -f "$PC/cert/server.crt.keep"
+fi
+check "letsencrypt: status has nothing secret in it" [ -z "$(grep "$SECRET" "$PC/status.json")" ]
+: > "$PC/ctl/uacme.log"
+pc2 issue --accept-terms > /dev/null
+check "letsencrypt: the account is made once" [ "$(sed 's/ .*//' "$PC/ctl/uacme.log" | tr '\n' ' ')" = "issue " ]
+
+# uacme exits 1: still current. The pair in use is made the Let's Encrypt one if it is not
+cp "$PC/cert/server.crt" "$PC/cert/letsencrypt.bak"
+echo "not it" > "$PC/cert/server.crt"
+echo self-signed > "$PC/cert/kind"
+echo 1 > "$PC/ctl/uacme-rc"
+rm -f "$PC/ctl/reloads"
+r=$(pc2 issue --accept-terms)
+check "letsencrypt: uacme exits 1: current" [ "$(echo "$r" | jsonfilter -e '@.result')" = current ]
+check "letsencrypt: and the Let's Encrypt pair is made the one in use" [ "$(cat "$PC/cert/kind")" = letsencrypt ]
+check "letsencrypt: with its certificate" cmp -s "$PC/cert/server.crt" "$PC_LE/le.crt"
+cp "$PC/cert/server.crt" "$PC/ctl/inuse"
+rm -f "$PC/ctl/reloads"
+pc2 issue --accept-terms > /dev/null
+check "letsencrypt: current and in use already: nothing is reloaded" [ ! -e "$PC/ctl/reloads" ]
+check "letsencrypt: or changed" cmp -s "$PC/cert/server.crt" "$PC/ctl/inuse"
+# uacme fails: said, with the line it gave; never the token
+echo 2 > "$PC/ctl/uacme-rc"
+echo "uacme: the server said: too many certificates already issued" > "$PC/ctl/uacme-err"
+r=$(pc2 issue --accept-terms)
+check "letsencrypt: uacme fails: failed, with its line" [ "$(echo "$r" | jsonfilter -e '@.result')" = failed -a -n "$(echo "$r" | jsonfilter -e '@.message' | grep 'too many certificates')" ]
+check "letsencrypt: last.json records the failure" [ "$(jsonfilter -i "$PC/cert/last.json" -e '@.result')" = failed -a -n "$(jsonfilter -i "$PC/cert/last.json" -e '@.message' | grep 'too many')" ]
+check "letsencrypt: and the pair in use was not touched" cmp -s "$PC/cert/server.crt" "$PC/ctl/inuse"
+check "letsencrypt: nothing is running after a failure" [ "$(pc2 status | jsonfilter -e '@.running')" = false ]
+rm -f "$PC/ctl/uacme-rc" "$PC/ctl/uacme-err"
+# The test server: its own account, and nothing installed
+echo "other pair" > "$PC/cert/server.crt"
+cp "$PC/cert/server.crt" "$PC/ctl/inuse"
+rm -f "$PC/ctl/reloads" "$PC/ctl/uacme.log"
+r=$(pc2 issue --staging --accept-terms)
+check "letsencrypt: staging: issued, and says it was the test server" [ "$(echo "$r" | jsonfilter -e '@.result')" = issued -a "$(echo "$r" | jsonfilter -e '@.staging')" = true ]
+check "letsencrypt: staging: its own account, on the staging server" [ "$(cat "$PC/ctl/uacme.log" | tr '\n' '|')" = "new  staging $PC/cert/acme-staging|issue mayhem.router.example.com staging $PC/cert/acme-staging|" ]
+check "letsencrypt: staging reloads nothing" [ ! -e "$PC/ctl/reloads" ]
+check "letsencrypt: and installs nothing" cmp -s "$PC/cert/server.crt" "$PC/ctl/inuse"
+check "letsencrypt: staging is recorded as such" [ "$(jsonfilter -i "$PC/cert/last.json" -e '@.staging')" = true ]
+check "letsencrypt: the production account is untouched" [ -f "$PC/cert/acme/private/key.pem" ]
+cp "$PC/cert/letsencrypt.bak" "$PC/cert/server.crt"
+
+# uacme keeps the certificate it replaced: two are enough
+for t in 1 2 3 4; do echo "old $t" > "$PC/cert/acme/mayhem.router.example.com/cert-2026010$t.pem"; touch -d "2026-01-0$t 00:00:00" "$PC/cert/acme/mayhem.router.example.com/cert-2026010$t.pem"; done
+pc2 issue --accept-terms > /dev/null
+pc_kept=$(find "$PC/cert/acme/mayhem.router.example.com" -name 'cert-*.pem' | wc -l)
+check "letsencrypt: old certificates are pruned to two (the newest)" [ "$pc_kept" = 2 -a -f "$PC/cert/acme/mayhem.router.example.com/cert-20260104.pem" ]
+
+# start: in the background, which the call does not wait for
+rm -f "$PC/cert/last.json"
+echo 1 > "$PC/ctl/uacme-rc"
+rm -f "$PC/ctl/uacme.fds"
+# shellcheck disable=SC3023
+r=$( ( exec 1000> "$PC/fd1000"; pc2 start --accept-terms ) )
+check "letsencrypt: start: started" [ "$(echo "$r" | jsonfilter -e '@.started')" = true ]
+for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+	[ -s "$PC/cert/last.json" ] && break
+	sleep 1
+done
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ "$(pc2 status | jsonfilter -e '@.running')" = false ] && break
+	sleep 1
+done
+check "letsencrypt: start: the background run holds nothing of the caller's (fd 1000)" [ -s "$PC/ctl/uacme.fds" -a -z "$(grep -w 1000 "$PC/ctl/uacme.fds")" ]
+check "letsencrypt: start: it ran" [ "$(jsonfilter -i "$PC/cert/last.json" -e '@.result')" = current ]
+# A look at the lock (a shared one, for a moment) does not make a run busy
+( exec 8< "$PC/run/lock"; flock -s 8; sleep 0.5 ) &
+sleep 0.2
+check "letsencrypt: a look at the lock, for a moment, does not make a run busy" [ "$(pc2 issue --accept-terms | jsonfilter -e '@.result')" != busy ]
+wait
+# One at a time (flock), and the page's polling sees it
+mkdir -p "$PC/run"
+( exec 9> "$PC/run/lock"; flock 9; exec sleep 30 ) &
+pc_pid2=$!
+sleep 1
+check "letsencrypt: status: running while a run holds the lock" [ "$(pc2 status | jsonfilter -e '@.running')" = true ]
+r=$(pc2 issue --accept-terms)
+check "letsencrypt: a second run is refused" [ "$(echo "$r" | jsonfilter -e '@.result')" = busy ]
+check "letsencrypt: start refuses too" [ -n "$(pc2 start --accept-terms | pc_err)" ]
+r=$(pc_set other.example.com "$SECRET" "")
+check "letsencrypt: set is refused while a certificate is being got" [ -n "$(echo "$r" | pc_err | grep 'being got')" ]
+check "letsencrypt: and changed nothing" [ "$(cat "$PC/cert/domain")" = router.example.com ]
+r=$(pc2 clear)
+check "letsencrypt: clear is refused while a certificate is being got" [ -n "$(echo "$r" | pc_err | grep 'being got')" ]
+check "letsencrypt: and changed nothing either" [ -s "$PC/cert/domain" -a -s "$PC/cert/cloudflare" ]
+kill "$pc_pid2" 2> /dev/null
+wait "$pc_pid2" 2> /dev/null
+
+# renew: nothing without a domain and an account; uacme renews only when it is due
+rm -f "$PC/ctl/uacme-rc" "$PC/ctl/uacme.log" "$PC/ctl/reloads"
+mv "$PC/cert/acme" "$PC/acme.away"
+pc2 renew
+check "letsencrypt: renew with no account does not call uacme" [ ! -e "$PC/ctl/uacme.log" ]
+mv "$PC/acme.away" "$PC/cert/acme"
+mv "$PC/cert/domain" "$PC/domain.away"
+pc2 renew
+check "letsencrypt: renew with no domain does not call uacme" [ ! -e "$PC/ctl/uacme.log" ]
+mv "$PC/domain.away" "$PC/cert/domain"
+echo 1 > "$PC/ctl/uacme-rc"
+rm -f "$PC/cert/last.json"
+pc2 renew
+check "letsencrypt: renew with a domain and an account asks uacme" [ "$(sed 's/ .*//' "$PC/ctl/uacme.log" | tr '\n' ' ')" = "issue " ]
+rm -f "$PC/ctl/uacme.log"
+pc2 renew --throttled
+check "letsencrypt: renew --throttled does not ask again within 12 hours" [ ! -e "$PC/ctl/uacme.log" ]
+sed 's/"at": *[0-9]*/"at": 1700000000/' "$PC/cert/last.json" > "$PC/last.tmp"
+cp "$PC/last.tmp" "$PC/cert/last.json"
+pc2 renew --throttled
+check "letsencrypt: and does after that" [ -s "$PC/ctl/uacme.log" ]
+# The hotplug asks for it too (not for a domain that is not set: it does nothing then)
+check "letsencrypt: the network coming up renews, throttled" grep -q 'pirate-cert renew --throttled' /etc/hotplug.d/iface/40-pirate-mayhem
+
+# The floor: a Let's Encrypt certificate that has run out is put right by a self-signed one
+if have_ssl; then
+	cp "$PC_LE/le.crt" "$PC/cert/server.crt"
+	echo '# EXPIRED' >> "$PC/cert/server.crt"
+	cp "$PC_LE/le.key" "$PC/cert/server.key"
+	echo letsencrypt > "$PC/cert/kind"
+	echo 2 > "$PC/ctl/uacme-rc"
+	echo "uacme: no" > "$PC/ctl/uacme-err"
+	rm -f "$PC/ctl/reloads" "$PC/cert/last.json"
+	pcenv env PIRATE_OPENSSL="$PC/bin/openssl-wrap" pirate-cert renew
+	check "letsencrypt: a certificate that ran out, and no renewal: self-signed in its place" [ "$(cat "$PC/cert/kind")" = self-signed ]
+	check "letsencrypt: with a valid pair" openssl x509 -checkend 0 -noout -in "$PC/cert/server.crt"
+	check "letsencrypt: and the service reloaded" [ -s "$PC/ctl/reloads" ]
+	check "letsencrypt: the domain and token are kept for the next try" [ -s "$PC/cert/domain" -a -s "$PC/cert/cloudflare" ]
+	check "letsencrypt: the self-signed one is for the app's names: mayhem.lan and mayhem.<domain>" [ "$(pc2 status | jsonfilter -e '@.names[*]' | tr '\n' ' ')" = "mayhem.lan mayhem.router.example.com " ]
+	# One that is good is left alone, even a day from its end
+	cp "$PC_LE/le.crt" "$PC/cert/server.crt"
+	cp "$PC_LE/le.key" "$PC/cert/server.key"
+	echo letsencrypt > "$PC/cert/kind"
+	cp "$PC/cert/server.crt" "$PC/ctl/inuse"
+	rm -f "$PC/ctl/reloads"
+	pc2 ensure
+	check "letsencrypt: ensure leaves a good Let's Encrypt certificate alone" cmp -s "$PC/cert/server.crt" "$PC/ctl/inuse"
+	check "letsencrypt: and does not reload for it" [ ! -e "$PC/ctl/reloads" ]
+	# A key that is not the certificate's is put right too
+	cp "$PC_LE/le.crt" "$PC/cert/server.crt"
+	openssl ecparam -name prime256v1 -genkey -noout -out "$PC/cert/server.key" 2> /dev/null
+	echo letsencrypt > "$PC/cert/kind"
+	pc2 ensure
+	check "letsencrypt: ensure remakes the pair when the key is not the certificate's" [ "$(cat "$PC/cert/kind")" = self-signed ]
+	cp "$PC_LE/le.crt" "$PC/cert/server.crt"
+	cp "$PC_LE/le.key" "$PC/cert/server.key"
+	echo letsencrypt > "$PC/cert/kind"
+	# clear: the domain, the token and the DNS entry gone, the router's own certificate back
+	rm -f "$PC/ctl/reloads"
+	r=$(pc2 clear)
+	check "letsencrypt: clear works" [ "$(echo "$r" | jsonfilter -e '@.ok')" = true ]
+	check "letsencrypt: clear forgets the domain and the token" [ ! -e "$PC/cert/domain" -a ! -e "$PC/cert/cloudflare" -a ! -e "$PC/cert/last.json" ]
+	check "letsencrypt: clear goes back to the self-signed certificate" [ "$(cat "$PC/cert/kind")" = self-signed ]
+	check "letsencrypt: clear reloads the HTTPS service" [ -s "$PC/ctl/reloads" ]
+	check "letsencrypt: clear keeps the account key" [ -f "$PC/cert/acme/private/key.pem" ]
+	check "letsencrypt: status after clear: no domain, no token" [ -z "$(pc2 status | jsonfilter -e '@.domain')" -a "$(pc2 status | jsonfilter -e '@.token_set')" = false -a "$(pc2 status | jsonfilter -e '@.trusted')" = false ]
+else
+	echo "skip - letsencrypt: no openssl in this rootfs: the fall back to a self-signed certificate, and clear, are not tested"
+	pc2 clear > /dev/null
+fi
+if [ "$mm_dns" = 1 ]; then
+	check "letsencrypt: clear takes the DNS entries out" [ -z "$(pc_names)" ]
+	check "letsencrypt: and leaves mayhem.lan" [ "$(uci -q get dhcp.lan.interface_name | tr ' ' '\n' | grep -cx mayhem.lan)" = 1 ]
+fi
+
+# The hook: creates the record, waits for the name servers, deletes it; declines what is not DNS-01
+pc_reset
+pc_set router.example.com "$SECRET" "" > /dev/null
+rm -f "$PC/ctl/log"
+hook() { pcenv /usr/libexec/pirate-cert-hook "$@"; }
+check "letsencrypt: hook: declines http-01" sh -c "! env PIRATE_CERT_DIR='$PC/cert' PIRATE_CERT_FETCH='$PC/bin/cf-fetch' /usr/libexec/pirate-cert-hook begin http-01 mayhem.router.example.com tok AUTHVALUE"
+for t in tls-alpn-01 dns-persist-01; do
+	check "letsencrypt: hook: declines $t" sh -c "! env PIRATE_CERT_DIR='$PC/cert' PIRATE_CERT_FETCH='$PC/bin/cf-fetch' /usr/libexec/pirate-cert-hook begin $t mayhem.router.example.com tok AUTHVALUE"
+done
+check "letsencrypt: hook: declines a name that is not a plain one" sh -c "! env PIRATE_CERT_DIR='$PC/cert' PIRATE_CERT_FETCH='$PC/bin/cf-fetch' /usr/libexec/pirate-cert-hook begin dns-01 '*.example.com' tok AUTHVALUE"
+check "letsencrypt: hook: Cloudflare was not asked about any of them" [ ! -s "$PC/ctl/log" ]
+: > "$PC/ctl/ns-has"
+check "letsencrypt: hook: begin dns-01 accepts the challenge" hook begin dns-01 mayhem.router.example.com tok AUTHVALUE
+check "letsencrypt: hook: the record is created at _acme-challenge.<name>, with the proof, short-lived and marked as ours" grep -q '^POST /zones/'"$ZID"'/dns_records {"type":"TXT","name":"_acme-challenge.mayhem.router.example.com","content":"\\"AUTHVALUE\\"","ttl":60,"comment":"pirate-radio acme"}$' "$PC/ctl/log"
+check "letsencrypt: hook: the zone's own name server was asked for the record" grep -q '^-type=TXT _acme-challenge.mayhem.router.example.com ns1.example.net$' "$PC/ctl/nslookup.log"
+check "letsencrypt: hook: the record's id is kept for the end" [ "$(cat "$PC/run/record.mayhem.router.example.com")" = rec123 ]
+hook "done" dns-01 mayhem.router.example.com tok AUTHVALUE
+check "letsencrypt: hook: done deletes the record" grep -q "^DELETE /zones/$ZID/dns_records/rec123" "$PC/ctl/log"
+check "letsencrypt: hook: and forgets its id" [ ! -e "$PC/run/record.mayhem.router.example.com" ]
+hook begin dns-01 mayhem.router.example.com tok AUTHVALUE
+rm -f "$PC/ctl/log"
+hook failed dns-01 mayhem.router.example.com tok AUTHVALUE
+check "letsencrypt: hook: failed deletes it too" grep -q "^DELETE /zones/$ZID/dns_records/rec123" "$PC/ctl/log"
+# Leftovers of ours from a run that was cut off are deleted first; other people's records are not
+cat > "$PC/ctl/records.json" <<'EOF'
+{"success":true,"result":[{"id":"old1","comment":"pirate-radio acme"},{"id":"other1","comment":"mine"},{"id":"old2","comment":"pirate-radio acme"}]}
+EOF
+rm -f "$PC/ctl/log"
+hook begin dns-01 mayhem.router.example.com tok AUTHVALUE
+check "letsencrypt: hook: leftover records of ours are deleted" [ "$(grep -c '^DELETE ' "$PC/ctl/log")" = 2 ]
+check "letsencrypt: hook: both of them" [ "$(grep '^DELETE ' "$PC/ctl/log" | sed 's#.*/##; s/ *$//' | tr '\n' ' ')" = "old1 old2 " ]
+check "letsencrypt: hook: and nobody else's" [ -z "$(grep other1 "$PC/ctl/log")" ]
+check "letsencrypt: hook: the leftovers go before the new record" [ "$(grep -n '^POST ' "$PC/ctl/log" | cut -d: -f1)" -gt "$(grep -n 'old2' "$PC/ctl/log" | cut -d: -f1)" ]
+hook "done" dns-01 mayhem.router.example.com tok AUTHVALUE
+# Name servers that never show the record: it goes on after its tries (it asked more than once)
+rm -f "$PC/ctl/ns-has" "$PC/ctl/nslookup.log" "$PC/ctl/records.json"
+check "letsencrypt: hook: goes on when the name servers do not show it in time" hook begin dns-01 mayhem.router.example.com tok AUTHVALUE
+check "letsencrypt: hook: having asked them more than once" [ "$(grep -c '^-type=TXT' "$PC/ctl/nslookup.log")" -ge 2 ]
+hook "done" dns-01 mayhem.router.example.com tok AUTHVALUE
+rm -f "$PC/cert/cloudflare"
+check "letsencrypt: hook: with no token saved, declines" sh -c "! env PIRATE_CERT_DIR='$PC/cert' PIRATE_CERT_FETCH='$PC/bin/cf-fetch' /usr/libexec/pirate-cert-hook begin dns-01 mayhem.router.example.com tok AUTHVALUE"
+check "letsencrypt: hook: the token was never in any argument but the header" [ -z "$(grep LEAK "$PC/ctl/log")" ]
+pc2 clear > /dev/null 2>&1
+
+# The rpcd plugin hands the token on in standard input, never in an argument
+rm -f "$PC/ctl/tool.log"
+echo '{"domain":"router.example.com","token":"'"$SECRET"'","zone":""}' | env PIRATE_CERT="$PC/bin/tool" PC_CTL="$PC/ctl" sh /usr/libexec/rpcd/pirate.cert call set > /dev/null
+check "letsencrypt: plugin: set gives the tool the domain as its only argument" [ "$(sed -n 1p "$PC/ctl/tool.log")" = "ARGS: set router.example.com" ]
+check "letsencrypt: plugin: and the token and zone on standard input" [ "$(sed -n 2p "$PC/ctl/tool.log")" = "token=$SECRET" -a "$(sed -n 3p "$PC/ctl/tool.log")" = "zone=" ]
+rm -f "$PC/ctl/tool.log"
+echo '{"accept_terms":true,"staging":true}' | env PIRATE_CERT="$PC/bin/tool" PC_CTL="$PC/ctl" sh /usr/libexec/rpcd/pirate.cert call issue > /dev/null
+check "letsencrypt: plugin: issue with the terms accepted, on the test server" [ "$(cat "$PC/ctl/tool.log")" = "ARGS: start --accept-terms --staging" ]
+rm -f "$PC/ctl/tool.log"
+echo '{}' | env PIRATE_CERT="$PC/bin/tool" PC_CTL="$PC/ctl" sh /usr/libexec/rpcd/pirate.cert call issue > /dev/null
+check "letsencrypt: plugin: issue without the terms passes none on" [ "$(cat "$PC/ctl/tool.log")" = "ARGS: start" ]
+rm -f "$PC/ctl/tool.log"
+env PIRATE_CERT="$PC/bin/tool" PC_CTL="$PC/ctl" sh /usr/libexec/rpcd/pirate.cert call clear > /dev/null
+check "letsencrypt: plugin: clear" [ "$(cat "$PC/ctl/tool.log")" = "ARGS: clear" ]
+sh /usr/libexec/rpcd/pirate.cert list > "$MM/list.json"
+check "letsencrypt: plugin: list offers set, issue and clear" jsonfilter -i "$MM/list.json" -e '@.set' -e '@.issue' -e '@.clear' -q
+check "letsencrypt: ACL: status is the only reading" [ "$(jsonfilter -i /usr/share/rpcd/acl.d/pirate-cert.json -e '@["pirate-cert"].read.ubus["pirate.cert"][*]')" = status ]
+check "letsencrypt: ACL: set, issue and clear are writes" [ "$(jsonfilter -i /usr/share/rpcd/acl.d/pirate-cert.json -e '@["pirate-cert"].write.ubus["pirate.cert"][*]' | sort | tr '\n' ' ')" = "clear issue set " ]
+check "letsencrypt: the page asks for them" grep -q 'call("pirate.cert", "set"' /www/app.js
+
+# The server: its own uhttpd, ChaCha20 only (no AES hardware here), restarted when the pair changes
+mkdir -p "$MM/cert-init"
+echo crt > "$MM/cert-init/server.crt"
+echo key > "$MM/cert-init/server.key"
+rm -f "$MM/procd.log" "$MM/verify.log"
+cat > "$MM/bin/verify-stub" <<'EOF'
+#!/bin/sh
+echo "$*" >> "$MM_VLOG"
+ls "/proc/$$/fd" 2> /dev/null | tr '\n' ' ' >> "$MM_VLOG.fds"
+EOF
+chmod 755 "$MM/bin/verify-stub"
+MM_VLOG=$MM/verify.log
+export MM_VLOG
+(
+	# shellcheck disable=SC2329
+	procd_open_instance() { :; }
+	# shellcheck disable=SC2329
+	procd_close_instance() { :; }
+	# shellcheck disable=SC2329
+	procd_set_param() { echo "$*" >> "$MM/procd.log"; }
+	PIRATE_CERT_DIR=$MM/cert-init
+	PIRATE_MAYHEM_RUN=$MM/run-init
+	PIRATE_MAYHEM_MOUNT=$MM/mnt
+	PIRATE_MAYHEM_SHARE=/usr/share/pirate-mayhem
+	PIRATE_MAYHEM_TOOL=$MM/bin/verify-stub
+	# Locks held, as procd's (fd 1000) and a script's own (fd 9) would be
+	# shellcheck disable=SC3023
+	exec 1000> "$MM/fd1000"
+	exec 9> "$MM/fd9"
+	# shellcheck disable=SC1091
+	. /etc/init.d/pirate-mayhem
+	start_service
+)
+sleep 1
+check "init: it runs uhttpd in the foreground, from its own web root" grep -q "^command /usr/sbin/uhttpd -f -h $MM/run-init/www " "$MM/procd.log"
+check "init: the web root is made in RAM, with the page that sends the browser on" [ -f "$MM/run-init/www/index.html" ]
+check "init: it makes no link to the copy: pirate-mayhem verify does, when the copy matches its list" [ ! -e "$MM/run-init/www/mayhem-mobile" ]
+check "init: and it asks for that look" [ "$(cat "$MM/verify.log" 2> /dev/null)" = verify ]
+check "init: in the background, without procd's lock (fd 1000) or the script's (fd 9), so a reload is not held up by it" [ -s "$MM/verify.log.fds" -a -z "$(grep -w -e 1000 -e 9 "$MM/verify.log.fds")" ]
+check "init: and no cgi-bin folder, which uhttpd would take for CGI" [ ! -e "$MM/run-init/www/cgi-bin" ]
+check "init: on 8443, IPv4 and IPv6, HTTPS with the pair" grep -q -e '-s 0.0.0.0:8443 -s \[::\]:8443 -C '"$MM"'/cert-init/server.crt -K '"$MM"'/cert-init/server.key' "$MM/procd.log"
+check "init: only ChaCha20-Poly1305 is offered" grep -q -e '-P TLS1-3-CHACHA20-POLY1305-SHA256:TLS-ECDHE-ECDSA-WITH-CHACHA20-POLY1305-SHA256:TLS-ECDHE-RSA-WITH-CHACHA20-POLY1305-SHA256 ' "$MM/procd.log"
+check "init: no listings, the RFC 1918 filter, keepalives, timeouts" grep -q -e ' -D -R -k 20 -A 1 -T 30 -N 20 -n 3$' "$MM/procd.log"
+check "init: no ubus or Lua, and no restriction on following the link to the card" [ -z "$(grep -e ' -x ' -e ' -u ' -e ' -l ' -e ' -S ' "$MM/procd.log")" ]
+check "init: it restarts when the certificate or key changes" grep -q "^file $MM/cert-init/server.crt $MM/cert-init/server.key" "$MM/procd.log"
+check "init: and comes back if it dies" grep -q '^respawn' "$MM/procd.log"
+if have_ssl; then
+	rm -rf "$MM/cert-init2"
+	(
+		# shellcheck disable=SC2329
+		procd_open_instance() { :; }
+		# shellcheck disable=SC2329
+		procd_close_instance() { :; }
+		# shellcheck disable=SC2329
+		procd_set_param() { :; }
+		PIRATE_CERT_DIR=$MM/cert-init2
+		PIRATE_MAYHEM_RUN=$MM/run-init2
+		PIRATE_MAYHEM_MOUNT=$MM/mnt
+		PIRATE_MAYHEM_SHARE=/usr/share/pirate-mayhem
+		PIRATE_MAYHEM_TOOL=/bin/true
+		export PIRATE_CERT_DIR
+		# shellcheck disable=SC1091
+		. /etc/init.d/pirate-mayhem
+		start_service
+	)
+	check "init: with no pair, it makes one before it starts" [ -s "$MM/cert-init2/server.crt" -a -s "$MM/cert-init2/server.key" ]
+fi
+check "cert: with no certificate, status says so" [ "$(env PIRATE_NSLOOKUP=false PIRATE_CERT_DIR="$MM/no-cert" pirate-cert status | jsonfilter -e '@.present')" = false ]
+check "cert: the keep.d file keeps /etc/pirate-cert" grep -qx /etc/pirate-cert/ /lib/upgrade/keep.d/pirate-cert
 
 echo "# ESP32 boards (pirate-esp)"
 pe() { pirate-esp "$@" 2> /dev/null | jsonfilter -e '@.error'; }

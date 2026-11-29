@@ -1,0 +1,15 @@
+{
+	"pirate-mayhem": {
+		"description": "Grant access to Mayhem Mobile's copy on the microSD card: what it is and when it was checked, and a check for a new version",
+		"read": {
+			"ubus": {
+				"pirate.mayhem": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"pirate.mayhem": [ "update" ]
+			}
+		}
+	}
+}

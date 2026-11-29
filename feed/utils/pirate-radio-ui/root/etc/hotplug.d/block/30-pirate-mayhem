@@ -1,0 +1,12 @@
+#!/bin/sh
+# shellcheck disable=SC3023  # (file descriptors above 9: procd's lock is on 1000)
+# A card put in or taken out: look at Mayhem Mobile's copy (pirate-mayhem verify).
+# After block-mount's own hook (10-mount), which mounts the card; a moment later,
+# as other partitions of the card settle. The copy is served only while it matches
+# the list of its files kept on the router's flash, and the card is shared over SMB.
+
+[ "$ACTION" = add ] || [ "$ACTION" = remove ] || exit 0
+[ -x /usr/sbin/pirate-mayhem ] || exit 0
+
+( sleep "${PIRATE_MAYHEM_DELAY:-5}"; /usr/sbin/pirate-mayhem verify ) > /dev/null 2>&1 1000>&- 9>&- &
+exit 0

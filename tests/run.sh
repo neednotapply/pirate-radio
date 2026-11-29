@@ -117,6 +117,22 @@ cp "$u/usr/libexec/rpcd/pirate.usb" "$ov/usr/libexec/rpcd/"
 cp "$u/usr/share/rpcd/acl.d/pirate-usb.json" "$ov/usr/share/rpcd/acl.d/"
 # What a page that has not signed in may see
 cp "$u/usr/share/rpcd/acl.d/pirate-public.json" "$ov/usr/share/rpcd/acl.d/"
+# Mayhem Mobile's copy on the card (pirate-mayhem) and the certificate for
+# its HTTPS port (pirate-cert), with their rpcd plugins and first-boot setup
+cp "$u/usr/sbin/pirate-mayhem" "$u/usr/sbin/pirate-cert" "$ov/usr/sbin/"
+cp "$u/usr/libexec/pirate-cert-hook" "$ov/usr/libexec/"
+cp "$u/etc/init.d/pirate-mayhem" "$ov/etc/init.d/"
+mkdir -p "$ov/usr/share/pirate-mayhem"
+cp "$u/usr/share/pirate-mayhem/index.html" "$ov/usr/share/pirate-mayhem/"
+cp "$u/usr/libexec/rpcd/pirate.mayhem" "$u/usr/libexec/rpcd/pirate.cert" "$ov/usr/libexec/rpcd/"
+cp "$u/usr/share/rpcd/acl.d/pirate-mayhem.json" "$u/usr/share/rpcd/acl.d/pirate-cert.json" "$ov/usr/share/rpcd/acl.d/"
+cp "$u/etc/uci-defaults/97-pirate-mayhem" "$ov/etc/uci-defaults/"
+mkdir -p "$ov/etc/hotplug.d/iface" "$ov/lib/upgrade/keep.d"
+cp "$u/etc/hotplug.d/iface/40-pirate-mayhem" "$ov/etc/hotplug.d/iface/"
+cp "$u/lib/upgrade/keep.d/pirate-cert" "$u/lib/upgrade/keep.d/pirate-mayhem" "$ov/lib/upgrade/keep.d/"
+cp "$u/etc/hotplug.d/block/30-pirate-mayhem" "$ov/etc/hotplug.d/block/"
+chmod 755 "$ov/usr/sbin/pirate-mayhem" "$ov/usr/sbin/pirate-cert" "$ov/usr/libexec/pirate-cert-hook" \
+	"$ov/etc/init.d/pirate-mayhem" "$ov/usr/libexec/rpcd/pirate.mayhem" "$ov/usr/libexec/rpcd/pirate.cert"
 cp "$u/etc/hotplug.d/block/05-pirate-usb" "$ov/etc/hotplug.d/block/"
 cp "$u/etc/hotplug.d/block/20-pirate-usb-card" "$ov/etc/hotplug.d/block/"
 cp "$u/etc/uci-defaults/96-pirate-usb" "$ov/etc/uci-defaults/"
@@ -143,7 +159,7 @@ chmod 755 "$ov/usr/sbin/pirate-router" "$ov/usr/sbin/pirate-capture" "$ov/usr/sb
 docker run --rm -v "$ov:/ov:ro" -v "$here/tests:/tests:ro" "$ROOTFS_IMAGE" sh -c '
 	if apk update > /dev/null 2>&1; then
 		apk add rtl-sdr rtl_433 rtl-ais libstdcpp6 libusb-1.0-0 \
-			ucode ucode-mod-fs ucode-mod-uci ubus > /tmp/apk.log 2>&1 ||
+			ucode ucode-mod-fs ucode-mod-uci ubus openssl-util > /tmp/apk.log 2>&1 ||
 			{ echo "apk add failed:"; cat /tmp/apk.log; }
 	else
 		echo "(offline: testing with the given packages only)"

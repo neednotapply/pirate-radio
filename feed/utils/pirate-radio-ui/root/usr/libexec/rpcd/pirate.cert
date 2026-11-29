@@ -1,0 +1,51 @@
+#!/bin/sh
+# rpcd plugin for the Pirate Radio web UI's certificate (the one the router's
+# HTTPS pages use, and the domain it can be got for). A thin wrapper over the
+# pirate-cert tool. The Cloudflare token is handed on in standard input, never
+# in an argument.
+#
+#   ubus call pirate.cert status
+#   ubus call pirate.cert set '{"domain":"router.example.com","token":"...","zone":""}'
+#   ubus call pirate.cert issue '{"accept_terms":true,"staging":false}'
+#   ubus call pirate.cert clear
+
+. /usr/share/libubox/jshn.sh
+
+TOOL=${PIRATE_CERT:-/usr/sbin/pirate-cert}
+
+run_set() {
+	local input domain token zone
+	read -r input
+	json_load "$input"
+	json_get_var domain domain
+	json_get_var token token
+	json_get_var zone zone
+	# (printf is the shell's own: the token is not in any process's arguments)
+	printf 'token=%s\nzone=%s\n' "$token" "$zone" | "$TOOL" set "$domain"
+}
+
+run_issue() {
+	local input accept_terms staging
+	read -r input
+	json_load "$input"
+	json_get_var accept_terms accept_terms
+	json_get_var staging staging
+	set --
+	[ "$accept_terms" != 1 ] || set -- "$@" --accept-terms
+	[ "$staging" != 1 ] || set -- "$@" --staging
+	"$TOOL" start "$@"
+}
+
+case "$1" in
+list)
+	echo '{ "status": {}, "set": { "domain": "str", "token": "str", "zone": "str" }, "issue": { "accept_terms": true, "staging": true }, "clear": {} }'
+	;;
+call)
+	case "$2" in
+	status) "$TOOL" status ;;
+	set)    run_set ;;
+	issue)  run_issue ;;
+	clear)  "$TOOL" clear ;;
+	esac
+	;;
+esac

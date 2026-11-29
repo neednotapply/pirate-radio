@@ -13,7 +13,9 @@
 				"pirate.phone": [ "status" ],
 				"pirate.flipper": [ "status", "info", "screen" ],
 				"pirate.portapack": [ "status", "info", "screen" ],
-				"pirate.meshcore": [ "public" ]
+				"pirate.meshcore": [ "public" ],
+				"pirate.mayhem": [ "status" ],
+				"pirate.cert": [ "status" ]
 			}
 		}
 	}

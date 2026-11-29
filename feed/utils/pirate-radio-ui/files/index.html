@@ -72,6 +72,13 @@
    or style.css after an update. They load under the version in ui-version
    (written when the package is built), which is fetched past the cache. */
 (function () {
+	// Not under the name Mayhem Mobile is opened by (mayhem.lan, mayhem.<domain>): cookies are
+	// scoped by host name, not by port, so a sign-in here would be readable by the app's scripts.
+	// Straight on to the app, before anything is loaded or any cookie set.
+	if (/^mayhem\./i.test(location.hostname)) {
+		location.replace("https://" + location.hostname + ":8443/mayhem-mobile/");
+		return;
+	}
 	function load(v) {
 		var q = v ? "?v=" + encodeURIComponent(v) : "";
 		var css = document.createElement("link"), js = document.createElement("script");

@@ -1,0 +1,20 @@
+#!/bin/sh
+# rpcd plugin for the Pirate Radio web UI's Mayhem Mobile page. A thin wrapper
+# over the pirate-mayhem tool.
+#
+#   ubus call pirate.mayhem status
+#   ubus call pirate.mayhem update     start a check for a new version, in the background
+
+TOOL=${PIRATE_MAYHEM:-/usr/sbin/pirate-mayhem}
+
+case "$1" in
+list)
+	echo '{ "status": {}, "update": {} }'
+	;;
+call)
+	case "$2" in
+	status) "$TOOL" status ;;
+	update) "$TOOL" start ;;
+	esac
+	;;
+esac

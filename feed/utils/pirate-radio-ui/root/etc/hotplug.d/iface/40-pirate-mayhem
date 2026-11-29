@@ -1,0 +1,25 @@
+#!/bin/sh
+# shellcheck disable=SC3023  # (file descriptors above 9: procd's lock is on 1000)
+# When the router gets online (an interface other than the LAN comes up), look
+# for a new Mayhem Mobile (pirate-mayhem check). Not at once: the clock needs
+# a moment to be set (the certificate of the site is checked against it) and
+# DNS to answer; and once more later if the site could not be reached. Then the
+# router's certificate for its domain (pirate-cert renew).
+
+[ "$ACTION" = ifup ] || exit 0
+case "$INTERFACE" in
+lan | loopback) exit 0 ;;
+esac
+[ -x /usr/sbin/pirate-mayhem ] || exit 0
+
+(
+	sleep "${PIRATE_MAYHEM_DELAY:-60}"
+	/usr/sbin/pirate-mayhem check || {
+		sleep "${PIRATE_MAYHEM_DELAY:-60}"
+		sleep "${PIRATE_MAYHEM_DELAY:-60}"
+		/usr/sbin/pirate-mayhem check
+	}
+	# And the certificate, if a domain is set (not if it was seen to lately)
+	[ -x /usr/sbin/pirate-cert ] && /usr/sbin/pirate-cert renew --throttled
+) > /dev/null 2>&1 1000>&- 9>&- &
+exit 0

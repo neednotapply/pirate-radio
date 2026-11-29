@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC3023  # (file descriptors above 9: procd's lock is on 1000)
 # pirate-usb: plug and play for USB drives. A flash drive or disk plugged into
 # the router's USB port is mounted under /mnt/usb/<its label> and shared while
 # it is plugged in: on the network over SMB (ksmbd, with wsdd2 so Windows'
@@ -37,6 +38,7 @@
 #                                  card or not (1/0; empty: unchanged)
 #   pirate-usb set_password        the share password, read from stdin
 #                                  (empty: no password, guests get in)
+#   pirate-usb card_open           1 if the card is shared with no share password, else 0
 #   pirate-usb card_in <dev>       true if <dev> is the microSD card, just
 #                                  mounted, and to be shared (the hotplug hook)
 
@@ -56,6 +58,7 @@ SHARES=${PIRATE_KSMBD_SHARES:-/var/run/config/ksmbd}
 PWDDB=${PIRATE_KSMBD_PWDDB:-/etc/ksmbd/ksmbdpwd.db}
 LIST=${PIRATE_USB_LIST:-/usr/libexec/pirate-usb-list}
 CARD_MP=${PIRATE_CARD_MP:-}
+MAYHEM=${PIRATE_MAYHEM_TOOL:-/usr/sbin/pirate-mayhem}
 HTTP_PORT=8082
 
 opt() { uci -q get "pirate-usb.share.$1" || echo "$2"; }
@@ -284,6 +287,12 @@ share_conf() {
 		printf "\toption create_mask '0666'\n"
 		printf "\toption dir_mask '0777'\n"
 		printf "\toption force_root '1'\n"
+		# Hides Mayhem Mobile's folder from browsing the card's share. This does
+		# not protect it: ksmbd matches the veto against the whole path, case
+		# sensitively, so writing by a full path or another spelling still gets
+		# through. What protects the app is pirate-mayhem's check of the copy
+		# against a list kept on the router's flash.
+		if [ "$dir" = "$(card_dir)" ]; then printf "\toption veto_files '/mayhem-mobile/'\n"; fi
 		if [ "$pw" = 1 ]; then
 			printf "\toption guest_ok 'no'\n"
 			printf "\toption users '%s'\n" "$u"
@@ -303,7 +312,23 @@ cmd_unshare() {
 	return 0
 }
 
+# mayhem_verify: Mayhem Mobile's copy on the card is served only while nobody
+# but the owner can write the card over the network (pirate-mayhem verify): look
+# again now that the sharing may have changed, in the background. It lets go of
+# the lock this script, and an init script running it (procd's, on file
+# descriptor 1000), may hold: a background run that kept them would hold up
+# every reload of that init script.
+mayhem_verify() {
+	[ -x "$MAYHEM" ] || return 0
+	( "$MAYHEM" verify > /dev/null 2>&1 1000>&- 9>&- & )
+}
+
 cmd_share() {
+	cmd_share_ "$@"
+	mayhem_verify
+}
+
+cmd_share_() {
 	local conf='' old
 	[ -x "$KSMBD_INIT" ] || return 0
 	[ "$(opt enabled 1)" = 1 ] && conf=$(share_conf)
@@ -323,7 +348,7 @@ cmd_share() {
 	fi > /dev/null 2>&1
 	# wsdd2 lists the router in Windows' Network view; its start takes 5 s
 	if [ -x "$WSDD2_INIT" ] && ! running "$WSDD2_INIT"; then
-		("$WSDD2_INIT" start > /dev/null 2>&1 &)
+		("$WSDD2_INIT" start > /dev/null 2>&1 1000>&- 9>&- &)
 	fi
 	return 0
 }
@@ -466,6 +491,7 @@ cmd_set() {
 	[ "$c" = - ] || uci -q set pirate-usb.share.card="$c"
 	uci -q commit pirate-usb
 	"$INIT" reload > /dev/null 2>&1
+	mayhem_verify
 	cmd_status
 }
 
@@ -497,6 +523,12 @@ cmd_set_password() {
 	cmd_status
 }
 
+# card_open: 1 if the microSD card is shared over SMB (as pirate-usb has it set)
+# with no share password: then anyone on the router's network can write to it
+cmd_card_open() {
+	if [ "$(opt enabled 1)" = 1 ] && [ "$(opt card 0)" = 1 ] && ! has_password; then echo 1; else echo 0; fi
+}
+
 case "$1" in
 add) cmd_add "$2" ;;
 remove) cmd_remove "$2" ;;
@@ -511,9 +543,10 @@ eject) cmd_eject "$2" ;;
 set) cmd_set "$2" "$3" ;;
 set_password) cmd_set_password ;;
 card_in) cmd_card_in "$2" ;;
+card_open) cmd_card_open ;;
 *)
 	echo "usage: pirate-usb add|remove <dev> | scan | drives | share [force] | unshare | unmount_all |" \
-		"status | list <name> [path] | eject <name> | set <enabled> [card] | set_password | card_in <dev>" >&2
+		"status | list <name> [path] | eject <name> | set <enabled> [card] | set_password | card_in <dev> | card_open" >&2
 	exit 1
 	;;
 esac

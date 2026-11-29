@@ -1,0 +1,749 @@
+#!/bin/sh
+# shellcheck disable=SC3023  # (file descriptors above 9: procd's lock is on 1000)
+# pirate-cert: the certificate the router's HTTPS pages use (the pirate-mayhem
+# service, a uhttpd of its own on port 8443: Mayhem Mobile needs WebUSB, which a
+# browser allows only on a secure page). uhttpd reads one pair of files,
+# server.crt and server.key in /etc/pirate-cert/, which is kept across firmware
+# upgrades. They are never on the microSD card: it is shared over SMB and on
+# port 8081.
+#
+# Mayhem Mobile is opened under a name of its own, never the one the router's
+# own pages are opened under: browsers scope cookies by host name, not by port,
+# so a script of the app (which updates itself from a third party's site) could
+# otherwise read the router's session cookie. The name is mayhem.lan, or with a
+# domain set, mayhem.<domain>. The router's own DNS answers it (dnsmasq's
+# interface_name for the LAN, which also covers IPv6), so it works with no
+# internet. Only that name: the bare domain is left alone, as it may be the
+# user's own website, which the router must not take over for its network.
+#
+# Two kinds of certificate go in /etc/pirate-cert/ (kind says which):
+#  - self-signed: the router's own, made with openssl, for the name. A browser
+#    warns about it the first time, and treats the page as less trusted (no HTTP
+#    cache of its own, no install).
+#  - letsencrypt: for mayhem.<domain>, a domain the user owns, from Let's
+#    Encrypt (uacme). The router is never reachable from the internet, so the
+#    challenge is DNS-01: the hook (/usr/libexec/pirate-cert-hook) puts a TXT
+#    record in the domain's Cloudflare zone through its API, and takes it out
+#    again. The domain and a Cloudflare API token are set on the web UI's
+#    Mayhem Mobile page.
+# What is in /etc/pirate-cert/: domain, cloudflare (the token and the zone,
+# 0600), acme/ and acme-staging/ (uacme's accounts and certificates, one per
+# Let's Encrypt server), last.json (what the last run came to).
+#
+#   pirate-cert ensure [--no-reload]   a good pair must be there: make a
+#                                      self-signed one if there is none, it runs
+#                                      out within 30 days, a Let's Encrypt one has
+#                                      expired, or the key is not the certificate's;
+#                                      reload the HTTPS service if it changed (not
+#                                      at boot: it is not running yet)
+#   pirate-cert set <domain>           save the domain and the Cloudflare token
+#                                      after trying them; the token (token=...)
+#                                      and an optional zone id (zone=...) come on
+#                                      standard input, one per line
+#   pirate-cert clear                  forget the domain and the token, and go
+#                                      back to a self-signed certificate
+#   pirate-cert issue [--staging] --accept-terms
+#                                      get or renew the Let's Encrypt certificate
+#                                      (--staging: from its test server; nothing is
+#                                      installed). --accept-terms says the user
+#                                      accepts the Subscriber Agreement
+#   pirate-cert start [--staging] --accept-terms
+#                                      the same, in the background (the web UI)
+#   pirate-cert renew [--throttled]    what cron and the network coming up run: renew
+#                                      if a domain is set and an account exists (uacme
+#                                      renews only when due), then ensure.
+#                                      --throttled: not if a run was lately
+#   pirate-cert status                 JSON: the domain, the name Mayhem Mobile is
+#                                      opened at, the certificate in use and the last
+#                                      run (nothing secret)
+
+. /usr/share/libubox/jshn.sh
+
+# Overridable for tests.
+DIR=${PIRATE_CERT_DIR:-/etc/pirate-cert}
+RUN=${PIRATE_CERT_RUN:-/var/run/pirate-cert}
+OPENSSL=${PIRATE_OPENSSL:-openssl}
+HTTPS_INIT=${PIRATE_HTTPS_INIT:-/etc/init.d/pirate-mayhem}
+DNSMASQ_INIT=${PIRATE_DNSMASQ_INIT:-/etc/init.d/dnsmasq}
+UACME=${PIRATE_UACME:-uacme}
+HOOK=${PIRATE_CERT_HOOK:-/usr/libexec/pirate-cert-hook}
+FETCH=${PIRATE_CERT_FETCH:-uclient-fetch}
+API=${PIRATE_CF_API:-https://api.cloudflare.com/client/v4}
+SELF=${PIRATE_CERT_SELF:-$0}
+NSLOOKUP=${PIRATE_NSLOOKUP:-nslookup}
+DNS_TTL=${PIRATE_CERT_DNS_TTL:-60}
+
+CRT=$DIR/server.crt
+KEY=$DIR/server.key
+KIND=$DIR/kind
+DOMAIN=$DIR/domain
+CF=$DIR/cloudflare
+LASTJ=$DIR/last.json
+ACME=$DIR/acme
+ACME_STG=$DIR/acme-staging
+DAYS=825
+# Made again this long before it runs out (in seconds)
+RENEW=$((30 * 86400))
+
+kind() {
+	local k=""
+	[ -r "$KIND" ] && read -r k < "$KIND"
+	echo "${k:-self-signed}"
+}
+
+saved_domain() {
+	local d=""
+	[ -r "$DOMAIN" ] && read -r d < "$DOMAIN"
+	echo "$d"
+}
+
+# mayhem_host: the name Mayhem Mobile is opened at (and the certificate is for)
+mayhem_host() {
+	local d
+	d=$(saved_domain)
+	if [ -n "$d" ]; then echo "mayhem.$d"; else echo mayhem.lan; fi
+}
+
+# cf_saved <name>: token or zone, from the file the token is kept in
+cf_saved() { sed -n "s/^$1=//p" "$CF" 2> /dev/null | head -n 1; }
+
+reload_https() { "$HTTPS_INIT" reload > /dev/null 2>&1; }
+
+# private <command>...: run it with files made readable by root only, and the
+# umask as it was after
+private() {
+	local old rc
+	old=$(umask)
+	umask 077
+	"$@"
+	rc=$?
+	umask "$old"
+	return "$rc"
+}
+
+# make_self_signed_: a new key and a certificate for the names Mayhem Mobile is
+# opened by: mayhem.lan, and mayhem.<domain> if a domain is set. Not the
+# router's address or its own name: the app is not opened by those. An EC P-256
+# key; a certificate for a server only.
+make_self_signed_() {
+	local alt conf rc d
+	d=$(saved_domain)
+	alt="DNS:mayhem.lan"
+	[ -z "$d" ] || alt="$alt,DNS:mayhem.$d"
+
+	mkdir -p "$DIR" || return 1
+	conf=$DIR/openssl.cnf.tmp.$$
+	cat > "$conf" <<-EOF
+		[req]
+		distinguished_name = dn
+		prompt = no
+		x509_extensions = ext
+		[dn]
+		CN = mayhem.lan
+		[ext]
+		basicConstraints = critical,CA:FALSE
+		keyUsage = critical,digitalSignature
+		extendedKeyUsage = serverAuth
+		subjectAltName = $alt
+	EOF
+	"$OPENSSL" ecparam -name prime256v1 -genkey -noout -out "$KEY.new.$$" 2> /dev/null &&
+		"$OPENSSL" req -new -x509 -config "$conf" -key "$KEY.new.$$" -days "$DAYS" -sha256 -out "$CRT.new.$$" 2> /dev/null
+	rc=$?
+	rm -f "$conf"
+	if [ "$rc" != 0 ]; then
+		rm -f "$KEY.new.$$" "$CRT.new.$$"
+		return 1
+	fi
+	chmod 600 "$KEY.new.$$"
+	echo self-signed > "$KIND.new.$$"
+	mv "$KEY.new.$$" "$KEY" && mv "$CRT.new.$$" "$CRT" && mv "$KIND.new.$$" "$KIND"
+}
+make_self_signed() { private make_self_signed_; }
+
+# The certificate that is there is good for now (it has not run out)
+valid_now() { "$OPENSSL" x509 -checkend 0 -noout -in "$CRT" > /dev/null 2>&1; }
+
+# The key is the certificate's own
+pair_matches() {
+	local a b
+	a=$("$OPENSSL" x509 -noout -pubkey -in "$CRT" 2> /dev/null)
+	b=$("$OPENSSL" pkey -pubout -in "$KEY" 2> /dev/null)
+	[ -n "$a" ] && [ "$a" = "$b" ]
+}
+
+cmd_ensure() {
+	local reload=1
+	[ "$1" = --no-reload ] && reload=0
+	if [ -s "$CRT" ] && [ -s "$KEY" ] && pair_matches; then
+		# (A certificate of another kind is its own renewal's to replace
+		# while it is good: its renewal is tried every day. Only one that
+		# has run out is put right here, so the HTTPS service always has a
+		# good pair)
+		if [ "$(kind)" != self-signed ]; then
+			valid_now && return 0
+		elif "$OPENSSL" x509 -checkend "$RENEW" -noout -in "$CRT" > /dev/null 2>&1; then
+			return 0
+		fi
+	fi
+	make_self_signed || { echo "pirate-cert: could not make a certificate" >&2; return 1; }
+	[ "$reload" = 0 ] || reload_https
+	return 0
+}
+
+# ---- one run at a time ----
+
+# A run holds a lock (flock, on file descriptor 9) for as long as it lives; a
+# process that dies lets go of it by itself. The lock file is never deleted, so
+# there is no moment when two runs could each take one.
+#
+# running: is a run going now? (its lock is held: a shared lock can't be taken
+# beside it. A shared one, so that looking does not itself keep a run from
+# taking the lock, and two lookers do not see each other.)
+running() {
+	[ -e "$RUN/lock" ] || return 1
+	! ( flock -n -s 8 ) 8< "$RUN/lock" 2> /dev/null
+}
+
+# lock: busy if another run holds it (once more after a second, as busybox's
+# flock has no wait with a time limit)
+lock() {
+	mkdir -p "$RUN" || return 1
+	exec 9> "$RUN/lock"
+	flock -n 9 || { sleep 1; flock -n 9; } || { exec 9>&-; return 1; }
+}
+
+unlock() { exec 9>&-; }
+
+# ---- the domain, the token and Cloudflare ----
+
+# err <message>: the reply of a call that did not work
+err() {
+	json_init
+	json_add_string error "$1"
+	json_dump
+}
+
+# valid_domain <name>: a plain, lower-case domain name of at least two labels
+# (no wildcard, no IP address), short enough to have mayhem. put before it
+valid_domain() {
+	local d="$1" l rest
+	[ "${#d}" -le 246 ] || return 1
+	case "$d" in *.*) ;; *) return 1 ;; esac
+	case "$d" in *.) return 1 ;; esac
+	rest=$d
+	while [ -n "$rest" ]; do
+		l=${rest%%.*}
+		case "$rest" in *.*) rest=${rest#*.} ;; *) rest="" ;; esac
+		case "$l" in "" | -* | *- | *[!a-z0-9-]*) return 1 ;; esac
+		[ "${#l}" -le 63 ] || return 1
+	done
+	# An IP address ends in a number; a name's last label is not all digits
+	case "${d##*.}" in *[!0-9]*) return 0 ;; esac
+	return 1
+}
+
+# cf <method> <path> [body]: one call to Cloudflare, as the token's owner, the
+# answer in CF_OUT. The token goes in the Authorization header only. That shows
+# in this process's arguments (/proc/<pid>/cmdline) while the call runs and
+# nowhere else; the other processes on the router are system daemons, so this
+# is acceptable.
+CF_OUT=""
+cf() {
+	if [ -n "$3" ]; then
+		CF_OUT=$("$FETCH" -q -T 20 -O - --header="Authorization: Bearer $CF_TOKEN" \
+			--header='Content-Type: application/json' --method="$1" --body-data="$3" "$API$2" 2> /dev/null 9>&- 1000>&-)
+	else
+		CF_OUT=$("$FETCH" -q -T 20 -O - --header="Authorization: Bearer $CF_TOKEN" \
+			--header='Content-Type: application/json' --method="$1" "$API$2" 2> /dev/null 9>&- 1000>&-)
+	fi
+}
+
+# cf_ok <rc>: did the call work? If not, CF_ERR says why, in plain words (with
+# Cloudflare's own when it gave one). uclient-fetch exits 4 when there is no
+# connection or DNS, 5 when the TLS certificate can't be checked, 8 for an HTTP error.
+CF_ERR=""
+cf_ok() {
+	local msg
+	case "$1" in
+	0) ;;
+	4) CF_ERR="Cloudflare could not be reached: is the router online?"; return 1 ;;
+	5) CF_ERR="Cloudflare's certificate could not be checked: is the router's clock set?"; return 1 ;;
+	8) CF_ERR="Cloudflare refused it (an HTTP error)"; return 1 ;;
+	*) CF_ERR="the call to Cloudflare failed (exit $1)"; return 1 ;;
+	esac
+	[ "$(jsonfilter -s "$CF_OUT" -e '@.success' 2> /dev/null)" = true ] && return 0
+	msg=$(jsonfilter -s "$CF_OUT" -e '@.errors[0].message' 2> /dev/null)
+	CF_ERR="Cloudflare said: ${msg:-no (the answer was not understood)}"
+	return 1
+}
+
+# dns_update <old domain> <new domain>: the router's own DNS answers
+# mayhem.<domain> with the router's addresses, IPv4 and IPv6 (dnsmasq's
+# --interface-name; a plain address entry would leave the IPv6 question to the
+# internet), and not the bare domain. Only this tool's entries are touched.
+# (mayhem.lan is added when the package is set up, and stays.) An earlier
+# version also answered the bare domain: that entry goes with the old domain.
+dns_update() {
+	local n
+	for n in $1; do
+		uci -q del_list "dhcp.lan.interface_name=$n"
+		uci -q del_list "dhcp.lan.interface_name=mayhem.$n"
+	done
+	for n in $2; do
+		uci -q del_list "dhcp.lan.interface_name=mayhem.$n"
+		uci add_list "dhcp.lan.interface_name=mayhem.$n"
+	done
+	uci commit dhcp
+	"$DNSMASQ_INIT" reload > /dev/null 2>&1
+}
+
+# cmd_set takes the lock, so that it can't happen in the middle of getting a
+# certificate (which would then install one for the domain just replaced)
+cmd_set() {
+	lock || { err "a certificate is being got: wait for it to finish, then save again"; return; }
+	cmd_set_ "$@"
+	unlock
+}
+
+cmd_set_() {
+	local domain token="" zone="" line old oldzone cand rc ident
+	# (BusyBox's tr here has no [:upper:]; names are ASCII)
+	# shellcheck disable=SC2018,SC2019
+	domain=$(echo "$1" | tr A-Z a-z)
+	while read -r line; do
+		case "$line" in
+		token=*) token=${line#token=} ;;
+		zone=*) zone=${line#zone=} ;;
+		esac
+	done
+	valid_domain "$domain" || { err "enter a domain name such as example.com"; return; }
+	ident=mayhem.$domain
+	old=$(saved_domain)
+	oldzone=$(cf_saved zone)
+	# (An empty token keeps the one saved)
+	[ -n "$token" ] || token=$(cf_saved token)
+	[ -n "$token" ] || { err "enter the Cloudflare API token"; return; }
+	case "$token" in
+	*[!A-Za-z0-9_-]*) err "the token has characters a Cloudflare token does not have: copy it again"; return ;;
+	esac
+	[ "${#token}" -le 200 ] || { err "that is too long for a Cloudflare token"; return; }
+	if [ -n "$zone" ] && ! echo "$zone" | grep -qE '^[0-9a-f]{32}$'; then
+		err "a Zone ID is 32 letters and digits (a-f, 0-9): copy it from the domain's Overview page in Cloudflare"
+		return
+	fi
+	# The same domain with a zone saved keeps it
+	[ -n "$zone" ] || [ "$old" != "$domain" ] || zone=$oldzone
+	CF_TOKEN=$token
+
+	cf GET /user/tokens/verify
+	rc=$?
+	if [ "$rc" = 8 ]; then
+		err "Cloudflare did not accept the token. It must be an API token made under My Profile, API Tokens."
+		return
+	fi
+	cf_ok "$rc" || { err "$CF_ERR"; return; }
+	[ "$(jsonfilter -s "$CF_OUT" -e '@.result.status' 2> /dev/null)" = active ] || { err "that token is not active in Cloudflare"; return; }
+
+	if [ -z "$zone" ]; then
+		cand=$ident
+		while :; do
+			cf GET "/zones?name=$cand"
+			rc=$?
+			if [ "$rc" = 8 ]; then
+				err "Cloudflare would not look up the domain's zone for this token. Add Zone, Zone, Read to the token, or enter the Zone ID (on the domain's Overview page in Cloudflare)."
+				return
+			fi
+			cf_ok "$rc" || { err "$CF_ERR"; return; }
+			zone=$(jsonfilter -s "$CF_OUT" -e '@.result[0].id' 2> /dev/null)
+			[ -z "$zone" ] || break
+			case "$cand" in *.*.*) cand=${cand#*.} ;; *) break ;; esac
+		done
+		# (Cloudflare answers a token that may not read zones with an empty list,
+		# not with an error: so an empty answer is advice, not "no such zone")
+		[ -n "$zone" ] || {
+			err "Cloudflare found no zone for $domain with this token. If the domain is in this Cloudflare account, add Zone, Zone, Read to the token, or enter the Zone ID (on the domain's Overview page); if not, check the domain."
+			return
+		}
+	fi
+
+	# What the certificate needs: to read and write the zone's TXT records
+	cf GET "/zones/$zone/dns_records?type=TXT&name=_acme-challenge.$ident&per_page=5"
+	rc=$?
+	if [ "$rc" = 8 ]; then
+		err "Cloudflare would not let the token read DNS records in that zone. The token needs Zone, DNS, Edit for the domain's zone."
+		return
+	fi
+	cf_ok "$rc" || { err "$CF_ERR"; return; }
+
+	save_token() {
+		mkdir -p "$DIR" && printf 'token=%s\nzone=%s\n' "$token" "$zone" > "$CF.new.$$" && mv "$CF.new.$$" "$CF"
+	}
+	if ! private save_token; then
+		err "can't save the token to /etc/pirate-cert"
+		return
+	fi
+	echo "$domain" > "$DOMAIN"
+	dns_update "$old" "$domain"
+	# The router's own certificate gets the new name too, so there is no name
+	# mismatch while Let's Encrypt's is still to come
+	if [ "$(kind)" = self-signed ] && make_self_signed; then reload_https; fi
+	json_init
+	json_add_boolean ok 1
+	json_add_string domain "$domain"
+	json_dump
+}
+
+cmd_clear() {
+	lock || { err "a certificate is being got: wait for it to finish, then remove it"; return; }
+	cmd_clear_
+	unlock
+}
+
+cmd_clear_() {
+	local old
+	old=$(saved_domain)
+	rm -f "$DOMAIN" "$CF" "$LASTJ"
+	dns_update "$old" ""
+	# Back to the router's own certificate
+	rm -f "$CRT" "$KEY" "$KIND"
+	cmd_ensure
+	json_init
+	json_add_boolean ok 1
+	json_dump
+}
+
+# ---- Let's Encrypt ----
+
+RESULT=""
+MESSAGE=""
+STAGING=0
+
+# record: what this run came to, kept in /etc/pirate-cert/last.json
+record() { private record_; }
+record_() {
+	local tmp="$LASTJ.tmp.$$"
+	mkdir -p "$DIR"
+	json_init
+	json_add_int at "$(date +%s)"
+	json_add_string result "$RESULT"
+	json_add_string message "$MESSAGE"
+	json_add_boolean staging "$STAGING"
+	json_dump > "$tmp" && mv "$tmp" "$LASTJ"
+}
+
+# install_le <uacme's folder> <name>: the certificate and its key become the
+# pair the server reads
+install_le() { private install_le_ "$@"; }
+install_le_() {
+	local conf="$1" d="$2"
+	cp "$conf/private/$d/key.pem" "$KEY.new.$$" && cp "$conf/$d/cert.pem" "$CRT.new.$$" || return 1
+	chmod 600 "$KEY.new.$$"
+	echo letsencrypt > "$KIND.new.$$"
+	mv "$KEY.new.$$" "$KEY" && mv "$CRT.new.$$" "$CRT" && mv "$KIND.new.$$" "$KIND" || return 1
+	reload_https
+}
+
+# prune <uacme's folder> <name>: uacme keeps the certificate it replaced as
+# cert-<time>.pem; two of them are enough
+prune() {
+	local f n=0
+	# shellcheck disable=SC2012,SC2045
+	for f in $(ls -t "$1/$2"/cert-*.pem 2> /dev/null); do
+		n=$((n + 1))
+		[ "$n" -le 2 ] || rm -f "$f"
+	done
+}
+
+# do_issue <staging 0/1>: sets RESULT and MESSAGE
+do_issue() {
+	local staging="$1" d ident conf rc line errf="$RUN/uacme.err" args=""
+	STAGING=$staging
+	d=$(saved_domain)
+	if [ -z "$d" ] || [ ! -s "$CF" ]; then
+		RESULT=failed
+		MESSAGE="no domain is set"
+		return
+	fi
+	ident=mayhem.$d
+	conf=$ACME
+	if [ "$staging" = 1 ]; then conf=$ACME_STG; args="-s"; fi
+	private mkdir -p "$conf" "$RUN" || { RESULT=failed; MESSAGE="can't write to /etc/pirate-cert"; return; }
+	# The account, once for each server, with no email address
+	if [ ! -f "$conf/private/key.pem" ]; then
+		# shellcheck disable=SC2086
+		"$UACME" -c "$conf" $args -t EC -b 256 -y new > /dev/null 2> "$errf" 9>&- 1000>&-
+		rc=$?
+		if [ "$rc" != 0 ] || [ ! -f "$conf/private/key.pem" ]; then
+			RESULT=failed
+			line=$(grep -v '^$' "$errf" 2> /dev/null | tail -n 1 | cut -c1-300)
+			MESSAGE="could not register with Let's Encrypt: ${line:-uacme exited with $rc}"
+			return
+		fi
+	fi
+	# shellcheck disable=SC2086
+	"$UACME" -c "$conf" $args -t EC -b 256 -h "$HOOK" issue "$ident" > /dev/null 2> "$errf" 9>&- 1000>&-
+	rc=$?
+	case "$rc" in
+	0)
+		RESULT=issued
+		if [ "$staging" = 1 ]; then
+			MESSAGE="got a certificate for $ident from Let's Encrypt's test server (not installed)"
+		elif install_le "$conf" "$ident"; then
+			MESSAGE="installed the certificate for $ident"
+		else
+			RESULT=failed
+			MESSAGE="got the certificate but could not install it"
+		fi
+		prune "$conf" "$ident"
+		;;
+	1)
+		RESULT=current
+		MESSAGE="the certificate for $ident is current"
+		# Make sure it is the one in use
+		if [ "$staging" != 1 ] && { [ "$(kind)" != letsencrypt ] || ! cmp -s "$conf/$ident/cert.pem" "$CRT"; }; then
+			install_le "$conf" "$ident" || { RESULT=failed; MESSAGE="could not install the certificate"; }
+		fi
+		;;
+	*)
+		RESULT=failed
+		line=$(grep -v '^$' "$errf" 2> /dev/null | tail -n 1 | cut -c1-300)
+		MESSAGE="Let's Encrypt did not issue it: ${line:-uacme exited with $rc}"
+		;;
+	esac
+	rm -f "$errf"
+}
+
+# run_issue <staging>: do_issue under the lock, and its record
+run_issue() {
+	lock || { RESULT=busy; MESSAGE="a certificate is being got already"; return; }
+	trap unlock EXIT
+	trap 'exit 1' INT TERM HUP
+	do_issue "$1"
+	record
+	unlock
+	trap - EXIT INT TERM
+}
+
+# flags <args>: the options of issue and start
+flags() {
+	STAGING=0
+	ACCEPT=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--staging) STAGING=1 ;;
+		--accept-terms) ACCEPT=1 ;;
+		esac
+		shift
+	done
+}
+
+reply() {
+	json_init
+	json_add_string result "$RESULT"
+	json_add_string message "$MESSAGE"
+	json_add_boolean staging "$STAGING"
+	json_dump
+}
+
+cmd_issue() {
+	flags "$@"
+	if [ "$ACCEPT" != 1 ]; then
+		err "Getting a certificate accepts Let's Encrypt's Subscriber Agreement: run it with --accept-terms to say you do"
+		return 1
+	fi
+	run_issue "$STAGING"
+	reply
+}
+
+cmd_start() {
+	local s=""
+	flags "$@"
+	if [ "$ACCEPT" != 1 ]; then
+		err "Getting a certificate accepts Let's Encrypt's Subscriber Agreement: it must be accepted first"
+		return
+	fi
+	if [ -z "$(saved_domain)" ] || [ ! -s "$CF" ]; then
+		err "set a domain and a Cloudflare token first"
+		return
+	fi
+	if running; then
+		err "a certificate is being got already"
+		return
+	fi
+	[ "$STAGING" = 1 ] && s=--staging
+	# Detached, so the caller is not held for the minute or two it takes
+	# shellcheck disable=SC2086
+	# (Without procd's lock, or this script's, on file descriptors 1000 and 9)
+	setsid "$SELF" issue --accept-terms $s > /dev/null 2>&1 < /dev/null 1000>&- 9>&- &
+	json_init
+	json_add_boolean started 1
+	json_dump
+}
+
+# recent: a run lately, so the network coming up need not try again: 12 hours
+# after one that went well, an hour after one that failed (a run on the test
+# server does not count)
+recent() {
+	local at result st now limit=43200
+	[ -r "$LASTJ" ] || return 1
+	at=$(jsonfilter -i "$LASTJ" -e '@.at' 2> /dev/null)
+	result=$(jsonfilter -i "$LASTJ" -e '@.result' 2> /dev/null)
+	st=$(jsonfilter -i "$LASTJ" -e '@.staging' 2> /dev/null)
+	[ "$st" != true ] || return 1
+	[ "$result" != failed ] || limit=3600
+	now=$(date +%s)
+	[ -n "$at" ] && [ "$now" -ge "$at" ] && [ $((now - at)) -lt "$limit" ]
+}
+
+cmd_renew() {
+	local d
+	d=$(saved_domain)
+	# With a domain, a token and an account (the terms were accepted when it was
+	# made): uacme renews only a certificate that is due
+	if [ -n "$d" ] && [ -s "$CF" ] && [ -f "$ACME/private/key.pem" ]; then
+		if [ "$1" = --throttled ] && recent; then
+			:
+		else
+			run_issue 0
+		fi
+	fi
+	cmd_ensure
+}
+
+# ---- what it is ----
+
+# not_after <file>: the expiry as 2028-12-01T12:00:00Z (from openssl's
+# "notAfter=Dec  1 12:00:00 2028 GMT")
+not_after() {
+	"$OPENSSL" x509 -noout -enddate -in "$1" 2> /dev/null | sed -n 's/^notAfter=//p' | awk '
+		BEGIN { split("Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec", m, " "); for (i = 1; i <= 12; i++) n[m[i]] = i }
+		{ split($3, t, ":"); printf "%04d-%02d-%02dT%02d:%02d:%02dZ\n", $4, n[$1], $2, t[1], t[2], t[3] }'
+}
+
+# cert_facts: what is in the certificate (its names, when it runs out, who
+# issued it) in F_NAMES, F_NA, F_EXP and F_ISS. Reading it takes openssl four
+# times, which is slow on this CPU and every open page asks for the status, so
+# it is kept in /var/run, under the certificate's md5sum, and read again only
+# when the certificate changes.
+F_NAMES=""
+F_NA=""
+F_EXP=""
+F_ISS=""
+cert_facts() {
+	local sum cache="$RUN/cert.cache" iss o
+	sum=$(md5sum < "$CRT" | cut -d' ' -f1)
+	if [ -r "$cache" ] && [ "$(sed -n 1p "$cache")" = "$sum" ]; then
+		F_NA=$(sed -n 's/^na=//p' "$cache")
+		F_EXP=$(sed -n 's/^exp=//p' "$cache")
+		F_ISS=$(sed -n 's/^iss=//p' "$cache")
+		F_NAMES=$(sed -n 's/^name=//p' "$cache")
+		return
+	fi
+	F_NAMES=$("$OPENSSL" x509 -noout -ext subjectAltName -in "$CRT" 2> /dev/null | sed 1d | tr ',' '\n' |
+		sed 's/^ *//; s/^IP Address://; s/^DNS://')
+	F_NA=$(not_after "$CRT")
+	F_EXP=$(date -u -d "$(echo "$F_NA" | sed 's/T/ /; s/Z$//')" +%s 2> /dev/null)
+	iss=$("$OPENSSL" x509 -noout -issuer -in "$CRT" 2> /dev/null | sed 's/^issuer= *//')
+	o=$(echo ", $iss" | sed -n 's/.*[ ,]O *= *\([^,]*\).*/\1/p')
+	[ -n "$o" ] || o=$(echo "$iss" | sed -n 's/.*CN *= *\(.*\)/\1/p')
+	F_ISS=${o:-$iss}
+	if mkdir -p "$RUN" 2> /dev/null; then
+		{
+			echo "$sum"
+			echo "na=$F_NA"
+			echo "exp=$F_EXP"
+			echo "iss=$F_ISS"
+			echo "$F_NAMES" | sed 's/^/name=/'
+		} > "$cache.$$" 2> /dev/null && mv "$cache.$$" "$cache"
+	fi
+}
+
+# dns_ok <name>: the router's own DNS answers the name with a private address.
+# (dnsmasq applies interface_name only while it serves DHCP on the LAN, and
+# not at all if another DHCP server is seen there: then it silently does not.)
+# The answer is kept for a minute (DNS_TTL) in /var/run, as every open page asks
+# for the status, and a lookup that is not answered waits for its timeout.
+dns_ok() {
+	local cache="$RUN/dns.cache" name at ok now
+	now=$(date +%s)
+	if [ -r "$cache" ]; then
+		read -r name at ok < "$cache"
+		if [ "$name" = "$1" ] && [ -n "$at" ] && [ "$now" -ge "$at" ] && [ $((now - at)) -lt "$DNS_TTL" ]; then
+			[ "$ok" = 1 ]
+			return
+		fi
+	fi
+	if "$NSLOOKUP" "$1" 127.0.0.1 2> /dev/null | sed -n '/^Name:/,$ p' | sed -n 's/^Address[^:]*: *//p' |
+		grep -qiE '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.|f[cd][0-9a-f]{2}:)'; then
+		ok=1
+	else
+		ok=0
+	fi
+	if mkdir -p "$RUN" 2> /dev/null; then
+		echo "$1 $now $ok" > "$cache.$$" 2> /dev/null && mv "$cache.$$" "$cache"
+	fi
+	[ "$ok" = 1 ]
+}
+
+cmd_status() {
+	local n now d k trusted=0 at host
+
+	json_init
+	d=$(saved_domain)
+	k=$(kind)
+	host=$(mayhem_host)
+	json_add_string domain "$d"
+	json_add_string mayhem_host "$host"
+	json_add_boolean dns_ok "$(dns_ok "$host" && echo 1 || echo 0)"
+	json_add_string provider cloudflare
+	json_add_boolean token_set "$([ -n "$(cf_saved token)" ] && echo 1 || echo 0)"
+	json_add_boolean zone_set "$([ -n "$(cf_saved zone)" ] && echo 1 || echo 0)"
+	json_add_boolean account "$([ -f "$ACME/private/key.pem" ] && echo 1 || echo 0)"
+	json_add_boolean running "$(running && echo 1 || echo 0)"
+	if [ ! -s "$CRT" ] || [ ! -s "$KEY" ]; then
+		json_add_boolean present 0
+		json_add_boolean trusted 0
+	else
+		json_add_boolean present 1
+		json_add_string kind "$k"
+		cert_facts
+		json_add_array names
+		while read -r n; do
+			[ -z "$n" ] || json_add_string "" "$n"
+		done <<-EOF
+			$F_NAMES
+		EOF
+		json_close_array
+		json_add_string not_after "$F_NA"
+		now=$(date +%s)
+		[ -z "$F_EXP" ] || json_add_int days_left $(((F_EXP - now) / 86400))
+		json_add_string issuer "$F_ISS"
+		# One the browsers trust: Let's Encrypt's, for the name, not run out
+		if [ "$k" = letsencrypt ] && [ -n "$d" ] && [ -n "$F_EXP" ] && [ "$F_EXP" -gt "$now" ] && echo "$F_NAMES" | grep -qx "$host"; then trusted=1; fi
+		json_add_boolean trusted "$trusted"
+	fi
+	if [ -r "$LASTJ" ]; then
+		at=$(jsonfilter -i "$LASTJ" -e '@.at' 2> /dev/null)
+		json_add_object last
+		json_add_int at "${at:-0}"
+		json_add_string result "$(jsonfilter -i "$LASTJ" -e '@.result' 2> /dev/null)"
+		json_add_string message "$(jsonfilter -i "$LASTJ" -e '@.message' 2> /dev/null)"
+		json_add_boolean staging "$([ "$(jsonfilter -i "$LASTJ" -e '@.staging' 2> /dev/null)" = true ] && echo 1 || echo 0)"
+		json_close_object
+	fi
+	json_dump
+}
+
+case "$1" in
+ensure) cmd_ensure "$2" ;;
+set) cmd_set "$2" ;;
+clear) cmd_clear ;;
+issue) shift; cmd_issue "$@" ;;
+start) shift; cmd_start "$@" ;;
+renew) cmd_renew "$2" ;;
+status) cmd_status ;;
+*)
+	echo "usage: pirate-cert ensure [--no-reload] | set <domain> | clear | issue [--staging] --accept-terms | start [...] | renew [--throttled] | status" >&2
+	exit 2
+	;;
+esac

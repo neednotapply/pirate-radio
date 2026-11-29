@@ -1,0 +1,587 @@
+#!/bin/sh
+# shellcheck disable=SC3023  # (file descriptors above 9: procd's lock is on 1000)
+# pirate-mayhem: a copy of Mayhem Mobile (a web app that drives a HackRF or
+# RTL-SDR plugged into a phone or computer, over WebUSB) kept on the microSD
+# card, so the Pirate Radio web UI can serve it with no internet. The site's
+# own deploy lists its files (precache.json); this fetches them all, checks
+# them, and swaps the new copy in whole, so a half-finished update never
+# replaces a working copy. Prints one JSON object per subcommand.
+#
+# Everything is on the card, under <mount point>/mayhem-mobile/:
+#   site/             the live copy, the site's files at their own paths
+#   new/              an update being fetched (gone when it is done)
+#   old/              the last copy, for the moment of the swap
+#   last-check.json   when the last check ran, and what came of it
+# site/.pirate-mayhem is a small note the update writes last: when it was
+# saved, how many files, how many bytes. Only a lock and the progress of a
+# running update (/var/run/pirate-mayhem) are kept on the card's side of things
+# anywhere else.
+#
+# The card is shared over SMB (pirate-usb), where guests can write until a share
+# password is set, and the web server serves what is on the card when it is
+# asked. So the copy is served only while nobody but the owner can write the
+# card over the network: that is, the card is not shared, or is shared with a
+# share password (pirate-usb card_open). Whoever can handle the card itself is
+# out of scope. And a list of the md5sum of every file of a saved copy, as it
+# was downloaded, is kept on the router's flash (/etc/pirate-mayhem/manifest,
+# about 2.5 KB, written only when a new version is saved; the card cannot hold
+# it, or it would be rewritten with the files), so that a copy damaged on the
+# card, or half written, is not served either. The web server (the pirate-mayhem
+# init script, on port 8443, HTTPS: WebUSB needs a secure page) serves the copy at
+# /mayhem-mobile/ through a link in its web root (/var/run/pirate-mayhem/www/
+# mayhem-mobile) that "verify" makes only when both hold, and takes away otherwise.
+#
+#   pirate-mayhem update [--force]  fetch a new copy if the site has one (--force:
+#                                   fetch it again whatever the site says)
+#   pirate-mayhem check             an update with no output, skipped if one worked
+#                                   in the last 10 minutes (cron, and the network
+#                                   coming up); exits 3 if the site could not be
+#                                   reached
+#   pirate-mayhem start [--force]   run an update in the background (the web UI)
+#   pirate-mayhem verify            check the copy against the list and the card's
+#                                   sharing, and put the link the web server serves
+#                                   the copy by in place, or take it away; a copy
+#                                   that does not match, or has no list (an older
+#                                   one), is fetched again (--force) in the
+#                                   background. Run when the server starts, when a
+#                                   card is put in or taken out, when the card's
+#                                   sharing changes (pirate-usb), and by every update
+#   pirate-mayhem status            JSON: the card, the copy, a running update, the
+#                                   last check, and where the copy is served
+
+. /usr/share/libubox/jshn.sh
+
+# Overridable for tests.
+UPSTREAM=${PIRATE_MAYHEM_URL:-$(uci -q get pirate-radio.mayhem.url)}
+UPSTREAM=${UPSTREAM:-https://rocketgod.dev/mayhem-mobile/}
+MOUNT=${PIRATE_MAYHEM_MOUNT:-$(uci -q get pirate-radio.storage.mountpoint)}
+MOUNT=${MOUNT:-/mnt/sdcard}
+MIN_FREE_MB=${PIRATE_MAYHEM_MIN_FREE_MB:-$(uci -q get pirate-radio.storage.min_free_mb)}
+MIN_FREE_MB=${MIN_FREE_MB:-256}
+BASE=${PIRATE_MAYHEM_ROOT:-$MOUNT/mayhem-mobile}
+RUN=${PIRATE_MAYHEM_RUN:-/var/run/pirate-mayhem}
+PROC=${PIRATE_PROC:-/proc}
+FETCH=${PIRATE_MAYHEM_FETCH:-uclient-fetch}
+SELF=${PIRATE_MAYHEM_SELF:-$0}
+MANIFEST=${PIRATE_MAYHEM_MANIFEST:-/etc/pirate-mayhem/manifest}
+WWW=${PIRATE_MAYHEM_WWW:-$RUN/www}
+USB=${PIRATE_USB:-/usr/sbin/pirate-usb}
+
+SITE=$BASE/site
+NEW=$BASE/new
+OLD=$BASE/old
+LAST=$BASE/last-check.json
+NOTE=.pirate-mayhem
+LINK=$WWW/mayhem-mobile
+VERIFY=$RUN/verify
+SUMS=$RUN/sums
+PORT=8443
+WEBPATH=/mayhem-mobile/
+
+# What the site may list: at most this many files, this many bytes in all
+MAX_FILES=500
+MAX_BYTES=${PIRATE_MAYHEM_MAX_BYTES:-67108864}
+# The most the list (precache.json) may be: jsonfilter reads all of it into memory
+MAX_LIST=262144
+# A check that worked this recently is not repeated
+RECENT=600
+
+# The site's address, always ending in a slash
+case "$UPSTREAM" in */) ;; *) UPSTREAM=$UPSTREAM/ ;; esac
+
+is_mounted() { awk -v m="$MOUNT" '$2 == m { found = 1 } END { exit !found }' "$PROC/mounts"; }
+
+free_mb() { df -Pk "$MOUNT" 2> /dev/null | awk 'NR == 2 { print int($4 / 1024) }'; }
+
+# room: the card has the free space it must keep (a copy of a site must not fill it)
+room() {
+	local free
+	free=$(free_mb)
+	[ -z "$free" ] || [ "$free" -ge "$MIN_FREE_MB" ]
+}
+
+# card_in: the card is still mounted, and the folder being filled is still
+# there. (A card pulled out mid-run leaves the mount point an empty folder on
+# the router's flash: nothing may be made there.)
+card_in() { is_mounted && [ -d "$NEW" ]; }
+
+# fetch <url> <file> <most bytes>: one file, politely (low priority, so a radio
+# job or the web UI is not slowed), and never more than <most bytes> of it: the
+# process is not let write a bigger file (ulimit -f counts 512-byte blocks), so
+# the card is not filled before the size can be looked at. Exits 4 when the
+# site could not be reached at all (no DNS, no connection), as uclient-fetch
+# does, and over 128 when it was killed for writing too much. It does not hold
+# the lock's file open.
+fetch() {
+	local blocks=$((($3 + 511) / 512 + 1))
+	rm -f "$2"
+	(
+		ulimit -f "$blocks" 2> /dev/null
+		exec nice -n 10 "$FETCH" -q -T 30 -O "$2" "$1" < /dev/null 2> /dev/null 9>&- 1000>&-
+	)
+}
+
+# json_field <file> <expression>: a value from a JSON file, or nothing
+json_field() { jsonfilter -i "$1" -e "$2" 2> /dev/null; }
+
+# note_field <name>: a value from the live copy's note
+note_field() { sed -n "s/^$1=//p" "$SITE/$NOTE" 2> /dev/null | head -n 1; }
+
+# The live copy is there and was saved whole (the note is written last)
+copy_complete() { [ -f "$SITE/$NOTE" ] && [ -f "$SITE/precache.json" ]; }
+
+# One run at a time: a run holds a lock (flock, on file descriptor 9) for as
+# long as it lives; a process that dies lets go of it by itself. The lock file
+# is never deleted, so there is no moment when two runs could each take one.
+#
+# running: is an update running now? (its lock is held: a shared lock can't be
+# taken beside it. A shared one, so that looking does not itself keep a run from
+# taking the lock, and two lookers do not see each other.)
+running() {
+	[ -e "$RUN/lock" ] || return 1
+	! ( flock -n -s 8 ) 8< "$RUN/lock" 2> /dev/null
+}
+
+# lock: busy if another run holds it (once more after a second, as busybox's
+# flock has no wait with a time limit, and a lookup may have it for an instant)
+lock() {
+	mkdir -p "$RUN" || return 1
+	exec 9> "$RUN/lock"
+	flock -n 9 || { sleep 1; flock -n 9; } || { exec 9>&-; return 1; }
+}
+
+unlock() {
+	rm -f "$RUN/progress"
+	exec 9>&-
+}
+
+# install_manifest: the md5sum of every file of the copy just saved, paths
+# relative to site/, on the router's flash: the sums taken of each file as it
+# was downloaded (in $SUMS), not of what is on the card after the swap, which
+# someone may have changed meanwhile. Not rewritten if it is the same.
+install_manifest() {
+	local tmp="$MANIFEST.new.$$"
+	mkdir -p "${MANIFEST%/*}" || return 1
+	if ! sort -k2 "$SUMS" > "$tmp" 2> /dev/null || [ ! -s "$tmp" ]; then
+		rm -f "$tmp"
+		return 1
+	fi
+	if cmp -s "$tmp" "$MANIFEST"; then rm -f "$tmp"; else mv "$tmp" "$MANIFEST"; fi
+}
+
+# card_open: the card is shared over SMB with no share password (pirate-usb), so
+# anyone on the network can write to it
+card_open() { [ "$("$USB" card_open 2> /dev/null)" = 1 ]; }
+
+SHARED_MSG="the card is shared over SMB with no share password, so anyone on the network could change the app: set a share password, or turn off sharing the card"
+
+# set_verify <result> <message>: what the last look at the copy found, for the status
+set_verify() {
+	VRESULT=$1
+	mkdir -p "$RUN" 2> /dev/null || return 0
+	{
+		echo "result=$1"
+		echo "message=$2"
+		echo "at=$(date +%s)"
+	} > "$VERIFY.$$" 2> /dev/null && mv "$VERIFY.$$" "$VERIFY"
+}
+
+# verify_link: does the copy match the list, and can nobody but the owner write
+# the card over the network? The link the web server serves the copy by is made
+# if both, and taken away if not. VRESULT: verified (and served), shared (the
+# card is shared with no share password, so it is not served, and the copy is
+# not looked at), damaged, unverified (no list), or nocopy. A file changed,
+# missing or added is damage.
+VRESULT=""
+verify_link() {
+	local bad="" have want
+	mkdir -p "$WWW" 2> /dev/null
+	if ! is_mounted || [ ! -d "$SITE" ]; then
+		rm -f "$LINK"
+		set_verify nocopy "there is no copy"
+		return
+	fi
+	# The sharing rule first: it is quick, and the link comes down at once when the
+	# card is opened to writing (what is on it is served as it is when asked)
+	if card_open; then
+		rm -f "$LINK"
+		set_verify shared "$SHARED_MSG"
+		return
+	fi
+	if ! copy_complete; then
+		rm -f "$LINK"
+		logger -t pirate-mayhem "the copy is incomplete: it is not served, and is fetched again" 2> /dev/null
+		set_verify damaged "the copy is incomplete: it is fetched again"
+		return
+	fi
+	if [ ! -s "$MANIFEST" ]; then
+		rm -f "$LINK"
+		set_verify unverified "this copy has no record of what it should hold: it is fetched again"
+		return
+	fi
+	if ! ( cd "$SITE" && md5sum -c "$MANIFEST" > /dev/null 2>&1 ); then
+		bad="a file of the copy was changed or is missing"
+	else
+		have=$(cd "$SITE" && find . ! -type d | sort)
+		want=$(sed 's/^[0-9a-f]* [ *]//' "$MANIFEST" | sort)
+		[ "$have" = "$want" ] || bad="a file was added to the copy"
+	fi
+	if [ -n "$bad" ]; then
+		rm -f "$LINK"
+		logger -t pirate-mayhem "$bad: the copy is not served, and is fetched again" 2> /dev/null
+		set_verify damaged "$bad: it is fetched again"
+		return
+	fi
+	if ln -sfn "$SITE" "$LINK"; then set_verify verified ""; else set_verify damaged "could not make the link"; fi
+}
+
+# record <result> <message>: what came of this check, kept on the card
+record() {
+	local tmp="$LAST.tmp.$$"
+	# (Not to a card that has been taken out: its folder is not there to write in)
+	if ! is_mounted || [ ! -d "$BASE" ]; then return 0; fi
+	json_init
+	json_add_int at "$(date +%s)"
+	json_add_string result "$1"
+	json_add_string message "$2"
+	json_dump > "$tmp" && mv "$tmp" "$LAST"
+}
+
+# validate_list <precache.json>: why the site's list can't be trusted, or
+# nothing if it can. It is input from the internet, so it is held to a plain
+# shape: a short hex commit, and paths that stay inside the site's folder
+validate_list() {
+	local file="$1" commit files n p
+	commit=$(json_field "$file" '@.commit')
+	# One line, all of it hex (a value with a second line must not pass)
+	if [ "$(printf '%s\n' "$commit" | wc -l)" != 1 ] || ! printf '%s\n' "$commit" | grep -qxE '[0-9a-f]{4,64}'; then
+		echo "its commit is not a short hex id"
+		return
+	fi
+	files=$(json_field "$file" '@.files[*]')
+	[ -n "$files" ] || { echo "it lists no files"; return; }
+	n=$(echo "$files" | wc -l)
+	[ "$n" -le "$MAX_FILES" ] || { echo "it lists $n files (at most $MAX_FILES)"; return; }
+	echo "$files" | grep -qxE '\./|\./index\.html' || { echo "it does not list the start page"; return; }
+	while read -r p; do
+		[ "$p" = ./ ] && continue
+		# Names of letters, digits, dot, dash and underscore; none of them
+		# a dot-name, so nothing is . or .. or hidden
+		if ! echo "$p" | grep -qE '^\./[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$' || echo "${p#./}" | grep -qE '(^|/)\.'; then
+			echo "it lists a path that is not allowed: $p"
+			return
+		fi
+	done <<-EOF
+		$files
+	EOF
+}
+
+# The result of the run (set by update_run)
+RESULT=""
+MESSAGE=""
+done_with() { RESULT=$1; MESSAGE=$2; }
+
+# update_run <force>: the whole update. Sets RESULT and MESSAGE.
+update_run() {
+	local force="$1" live="" cur="" bad list total=0 n=0 p rel url dest bytes=0 size left rc again version
+
+	is_mounted || { done_with nocard "no microSD card is mounted at $MOUNT"; return; }
+	room || { done_with failed "the card has $(free_mb) MB free; at least $MIN_FREE_MB MB are needed"; return; }
+	mkdir -p "$BASE" || { done_with failed "can't write to the card"; return; }
+	# What a run that was cut off may have left: a swap half done (no live
+	# copy, but the one before it), and a copy half fetched
+	[ -d "$SITE" ] || [ ! -d "$OLD" ] || mv "$OLD" "$SITE"
+	rm -rf "$NEW" "$OLD"
+	mkdir "$NEW" || { done_with failed "can't write to the card"; return; }
+	: > "$SUMS"
+
+	# What the site has now
+	fetch "${UPSTREAM}precache.json" "$NEW/precache.json" "$MAX_LIST"
+	case $? in
+	0) ;;
+	4) rm -rf "$NEW"; done_with offline "the site could not be reached"; return ;;
+	*) rm -rf "$NEW"; done_with failed "the site's list of files (precache.json) could not be fetched"; return ;;
+	esac
+	bad=$(validate_list "$NEW/precache.json")
+	[ -z "$bad" ] || { rm -rf "$NEW"; done_with failed "the site's list was refused: $bad"; return; }
+	cur=$(json_field "$NEW/precache.json" '@.commit')
+	if copy_complete; then live=$(json_field "$SITE/precache.json" '@.commit'); fi
+	if [ "$force" != 1 ] && [ -n "$live" ] && [ "$live" = "$cur" ]; then
+		rm -rf "$NEW"
+		done_with current "the copy is the site's latest ($cur)"
+		return
+	fi
+
+	# The files: the site's list as it is (the start page is "./": saved as
+	# index.html), with the service worker its page registers, which the
+	# list leaves out. precache.json is the one already fetched.
+	list=$NEW/.list
+	{
+		json_field "$NEW/precache.json" '@.files[*]'
+		echo ./sw.js
+	} | grep -vxE '\./precache\.json' | sort -u > "$list"
+	# Listed both ways, the start page is fetched once
+	if grep -qx './index.html' "$list"; then grep -vxF './' "$list" > "$list.2"; mv "$list.2" "$list"; fi
+	total=$(wc -l < "$list")
+	echo "0 $total" > "$RUN/progress"
+	while read -r p; do
+		if [ "$p" = ./ ]; then
+			rel=index.html
+			url=$UPSTREAM
+		else
+			rel=${p#./}
+			url=$UPSTREAM$rel
+		fi
+		dest=$NEW/$rel
+		# Before each file: the card is still in, and has room. Only folders
+		# inside the one being filled are made.
+		card_in || { done_with failed "the microSD card was taken out"; return; }
+		room || { rm -rf "$NEW"; done_with failed "the card is full: it must keep $MIN_FREE_MB MB free"; return; }
+		[ "${dest%/*}" = "$NEW" ] || mkdir -p "${dest%/*}"
+		left=$((MAX_BYTES - bytes))
+		fetch "$url" "$dest" "$left"
+		rc=$?
+		if [ "$rc" != 0 ]; then
+			rm -rf "$NEW"
+			if [ "$rc" -ge 128 ]; then
+				done_with failed "$rel is bigger than what is left of the $((MAX_BYTES / 1048576)) MB the site may have"
+			else
+				done_with failed "could not fetch $rel"
+			fi
+			return
+		fi
+		# What was downloaded, as it was, for the list on the flash
+		( cd "$NEW" && md5sum "./$rel" ) >> "$SUMS"
+		size=$(wc -c < "$dest")
+		bytes=$((bytes + size))
+		if [ "$bytes" -gt "$MAX_BYTES" ]; then
+			rm -rf "$NEW"
+			done_with failed "the site's files pass $((MAX_BYTES / 1048576)) MB"
+			return
+		fi
+		n=$((n + 1))
+		echo "$n $total" > "$RUN/progress"
+	done < "$list"
+	rm -f "$list"
+
+	# Has the site changed while this was fetching? Then these files may
+	# not belong together: keep what there is and try again later
+	card_in || { done_with failed "the microSD card was taken out"; return; }
+	if fetch "${UPSTREAM}precache.json" "$NEW/.again" "$MAX_LIST"; then
+		again=$(json_field "$NEW/.again" '@.commit')
+	else
+		again=""
+	fi
+	rm -f "$NEW/.again"
+	if [ "$again" != "$cur" ]; then
+		rm -rf "$NEW"
+		done_with failed "the site changed while its files were being fetched; trying again later"
+		return
+	fi
+
+	# precache.json counts as a file, and size, of the copy
+	bytes=$((bytes + $(wc -c < "$NEW/precache.json")))
+	{
+		echo "saved_at=$(date +%s)"
+		echo "files=$((total + 1))"
+		echo "bytes=$bytes"
+	} > "$NEW/$NOTE"
+	( cd "$NEW" && md5sum ./precache.json "./$NOTE" ) >> "$SUMS"
+	sync
+
+	# The swap: the live copy steps aside for an instant (not if the card has gone).
+	# The link is taken down first, and made again only after the new copy has been
+	# checked against the list of what was downloaded.
+	card_in || { done_with failed "the microSD card was taken out"; return; }
+	rm -f "$LINK"
+	if [ -d "$SITE" ]; then
+		mv "$SITE" "$OLD" || { rm -rf "$NEW"; done_with failed "can't replace the old copy"; return; }
+		mv "$NEW" "$SITE" || {
+			mv "$OLD" "$SITE"
+			rm -rf "$NEW"
+			done_with failed "can't put the new copy in place"
+			return
+		}
+		rm -rf "$OLD"
+	else
+		mv "$NEW" "$SITE" || { rm -rf "$NEW"; done_with failed "can't put the new copy in place"; return; }
+	fi
+	version=$(json_field "$SITE/version.json" '@.version')
+	done_with updated "saved ${version:+version $version, }commit $cur"
+}
+
+# run_update <force>: the update, under the lock, and its record
+run_update() {
+	local force="$1" open=0
+	lock || { RESULT=busy; MESSAGE="an update is running already"; return; }
+	trap unlock EXIT
+	trap 'exit 1' INT TERM HUP
+	# A copy that does not match its list, or has none, is fetched again
+	# whatever the site's commit is
+	verify_link
+	case "$VRESULT" in damaged | unverified) force=1 ;; esac
+	if card_open; then open=1; fi
+	update_run "$force"
+	# A new copy: its list on the flash. Not if the card was open to writing when
+	# the run began or ended: someone may have written a file while it was being
+	# downloaded, or before it was hashed, and the list would record that. The
+	# copy then has no list (it is unverified, not served), and the first check
+	# or look after the card is closed downloads it again.
+	if [ "$RESULT" = updated ]; then
+		if [ "$open" = 1 ] || card_open; then
+			rm -f "$MANIFEST"
+		else
+			install_manifest || logger -t pirate-mayhem "could not write the list of the copy's files" 2> /dev/null
+		fi
+	fi
+	# The link is looked at after every run, whatever it came to (the card's sharing
+	# may have changed meanwhile; a swap that failed leaves the old copy)
+	[ "$RESULT" = nocard ] || verify_link
+	[ "$RESULT" = nocard ] || record "$RESULT" "$MESSAGE"
+}
+
+reply() {
+	json_init
+	json_add_string result "$RESULT"
+	json_add_string message "$MESSAGE"
+	json_dump
+}
+
+cmd_update() {
+	local force=0
+	[ "$1" = --force ] && force=1
+	run_update "$force"
+	reply
+}
+
+cmd_check() {
+	local at result now
+	if [ -r "$LAST" ]; then
+		at=$(json_field "$LAST" '@.at')
+		result=$(json_field "$LAST" '@.result')
+		now=$(date +%s)
+		# (Not if the copy was found damaged: that is put right at once)
+		case "$result" in
+		current | updated)
+			[ "$(sed -n 's/^result=//p' "$VERIFY" 2> /dev/null)" = verified ] &&
+				[ -n "$at" ] && [ "$now" -ge "$at" ] && [ $((now - at)) -lt "$RECENT" ] && exit 0
+			;;
+		esac
+	fi
+	run_update 0
+	[ "$RESULT" = offline ] && exit 3
+	exit 0
+}
+
+cmd_start() {
+	local force=""
+	[ "$1" = --force ] && force=--force
+	json_init
+	if ! is_mounted; then
+		json_add_string error "no microSD card is mounted at $MOUNT"
+	elif running; then
+		json_add_string error "an update is running already"
+	else
+		# Detached, so the caller is not held for the minutes it may take
+		# shellcheck disable=SC2086
+		# (Without the lock of this script's, or of procd's, which an init script's
+		# background children would otherwise hold up reloads with)
+		setsid "$SELF" update $force > /dev/null 2>&1 < /dev/null 1000>&- 9>&- &
+		json_add_boolean started 1
+	fi
+	json_dump
+}
+
+# cmd_verify: look at the copy and the link; a copy that does not match is
+# fetched again in the background
+cmd_verify() {
+	if ! lock; then
+		# A run holds the lock, and applies the rule itself when it ends; but taking
+		# the link down is always safe, so if the card is open it is done now
+		if card_open; then
+			rm -f "$LINK"
+			set_verify shared "$SHARED_MSG"
+		fi
+		exit 0
+	fi
+	verify_link
+	unlock
+	case "$VRESULT" in
+	damaged | unverified) cmd_start --force > /dev/null ;;
+	esac
+}
+
+cmd_status() {
+	local mounted=0 at result msg v n m
+
+	json_init
+	is_mounted && mounted=1
+	json_add_boolean card "$mounted"
+	if [ "$mounted" = 1 ] && copy_complete; then
+		json_add_object copy
+		json_add_string version "$(json_field "$SITE/version.json" '@.version')"
+		json_add_string commit "$(json_field "$SITE/precache.json" '@.commit')"
+		json_add_string built_at "$(json_field "$SITE/version.json" '@.builtAt')"
+		v=$(note_field saved_at)
+		json_add_int saved_at "${v:-0}"
+		v=$(note_field files)
+		json_add_int files "${v:-0}"
+		v=$(note_field bytes)
+		json_add_int bytes "${v:-0}"
+		# What the last look found (not looked at again here: that takes a second
+		# or two, and every open page asks)
+		v=$(sed -n 's/^result=//p' "$VERIFY" 2> /dev/null)
+		# Matches its list (not known while the card is open: it is not looked at then), and served
+		case "$v" in verified) json_add_boolean verified 1 ;; *) json_add_boolean verified 0 ;; esac
+		json_add_boolean served "$([ "$v" = verified ] && echo 1 || echo 0)"
+		# Why not served: card_shared_open, damaged, unverified, or not_checked
+		case "$v" in
+		verified) ;;
+		shared) json_add_string not_served_reason card_shared_open ;;
+		damaged | unverified) json_add_string not_served_reason "$v" ;;
+		*) json_add_string not_served_reason not_checked ;;
+		esac
+		json_add_string verify_message "$(sed -n 's/^message=//p' "$VERIFY" 2> /dev/null)"
+		json_close_object
+	fi
+	# The card shared over SMB with no password: anyone on the network can write to it
+	json_add_boolean card_shared_open "$([ "$("$USB" card_open 2> /dev/null)" = 1 ] && echo 1 || echo 0)"
+	if running; then
+		json_add_boolean running 1
+		if read -r n m < "$RUN/progress" 2> /dev/null; then
+			json_add_object progress
+			json_add_int "done" "$n"
+			json_add_int total "$m"
+			json_close_object
+		fi
+	else
+		json_add_boolean running 0
+	fi
+	if [ "$mounted" = 1 ] && [ -r "$LAST" ]; then
+		at=$(json_field "$LAST" '@.at')
+		result=$(json_field "$LAST" '@.result')
+		msg=$(json_field "$LAST" '@.message')
+		json_add_object last
+		json_add_int at "${at:-0}"
+		json_add_string result "$result"
+		json_add_string message "$msg"
+		json_close_object
+	fi
+	json_add_object served
+	json_add_int port "$PORT"
+	json_add_string path "$WEBPATH"
+	json_close_object
+	json_dump
+}
+
+case "$1" in
+update) cmd_update "$2" ;;
+check) cmd_check ;;
+start) cmd_start "$2" ;;
+verify) cmd_verify ;;
+status) cmd_status ;;
+*)
+	echo "usage: pirate-mayhem update [--force] | check | start [--force] | verify | status" >&2
+	exit 2
+	;;
+esac

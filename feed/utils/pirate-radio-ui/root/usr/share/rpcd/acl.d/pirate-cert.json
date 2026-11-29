@@ -1,0 +1,15 @@
+{
+	"pirate-cert": {
+		"description": "Grant access to the certificate the router's HTTPS pages use: what kind it is, its names and when it runs out; and setting a domain for a Let's Encrypt certificate, getting it, and going back to the router's own",
+		"read": {
+			"ubus": {
+				"pirate.cert": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"pirate.cert": [ "set", "issue", "clear" ]
+			}
+		}
+	}
+}

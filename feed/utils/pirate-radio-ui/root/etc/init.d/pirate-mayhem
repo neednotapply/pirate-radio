@@ -1,0 +1,60 @@
+#!/bin/sh /etc/rc.common
+# shellcheck disable=SC3023  # (file descriptors above 9: procd's lock is on 1000)
+# Mayhem Mobile's web server (see pirate-mayhem): a uhttpd of its own, on port
+# 8443 over HTTPS (WebUSB needs a secure page), that serves the copy kept on the
+# microSD card. It is opened under a name of its own (mayhem.lan, or
+# mayhem.<domain>; see pirate-cert), never the name the router's pages are
+# opened under: cookies are scoped by host name, not by port.
+#
+# It is not an instance of OpenWrt's uhttpd service, because that has no way to
+# say which ciphers to offer, and this router has no AES hardware: AES-GCM
+# serves 1.5 MB/s here, ChaCha20-Poly1305 6.2 MB/s. Browsers all support
+# ChaCha20, and uhttpd (mbedtls) follows the browser's order, so only ChaCha20
+# is offered (-P). The ECDSA suite is the one the router's own certificate
+# needs; the RSA one is for a key that might be RSA one day.
+#
+# The web root is made here, in /var/run (RAM): a page that sends the browser on
+# to the app. The link to the copy on the card is not made here: pirate-mayhem
+# verify makes it (wherever the card is mounted) only when the copy matches the
+# list of its files kept on the router's flash, and takes it away otherwise, so
+# a copy that was changed (the card is shared over SMB) is not served. It is run
+# here, in the background. uhttpd turns CGI on at <web root>/cgi-bin unless told
+# not to, and that folder is not there: only root can make one in this web root,
+# and the app is served from /mayhem-mobile/, not from there.
+#
+# The certificate and key are /etc/pirate-cert/server.crt and server.key
+# (pirate-cert): when they change, a reload restarts this.
+
+USE_PROCD=1
+START=51
+STOP=49
+
+DIR=${PIRATE_CERT_DIR:-/etc/pirate-cert}
+SHARE=${PIRATE_MAYHEM_SHARE:-/usr/share/pirate-mayhem}
+RUN=${PIRATE_MAYHEM_RUN:-/var/run/pirate-mayhem}
+WWW=$RUN/www
+MAYHEM=${PIRATE_MAYHEM_TOOL:-/usr/sbin/pirate-mayhem}
+CIPHERS=TLS1-3-CHACHA20-POLY1305-SHA256:TLS-ECDHE-ECDSA-WITH-CHACHA20-POLY1305-SHA256:TLS-ECDHE-RSA-WITH-CHACHA20-POLY1305-SHA256
+
+start_service() {
+	# A pair there must be before uhttpd can listen
+	{ [ -s "$DIR/server.crt" ] && [ -s "$DIR/server.key" ]; } ||
+		/usr/sbin/pirate-cert ensure --no-reload || return 1
+
+	mkdir -p "$WWW" && cp "$SHARE/index.html" "$WWW/index.html" || return 1
+	# (procd's lock is held on file descriptor 1000: a background child that kept it
+	# would hold up every reload of this script, for as long as it runs)
+	( "$MAYHEM" verify > /dev/null 2>&1 1000>&- 9>&- & )
+
+	# -D no directory listings, -R no answers to the internet's addresses for
+	# private ones, -k keepalive seconds, -A TCP keepalive, -T network timeout,
+	# -N connections, -n requests at once. No ubus, no Lua.
+	procd_open_instance
+	procd_set_param command /usr/sbin/uhttpd -f -h "$WWW" \
+		-s 0.0.0.0:8443 -s '[::]:8443' \
+		-C "$DIR/server.crt" -K "$DIR/server.key" -P "$CIPHERS" \
+		-D -R -k 20 -A 1 -T 30 -N 20 -n 3
+	procd_set_param file "$DIR/server.crt" "$DIR/server.key"
+	procd_set_param respawn
+	procd_close_instance
+}
