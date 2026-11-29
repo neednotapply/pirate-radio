@@ -54,6 +54,7 @@ cp "$f/status.cgi" "$ov/www/cgi-bin/pirate-radio"
 mkdir -p "$ov/etc/hotplug.d/usb" "$ov/etc/uci-defaults"
 cp "$f/pirate-radio.hotplug" "$ov/etc/hotplug.d/usb/20-pirate-radio"
 cp "$f/pirate-radio.migrate" "$ov/etc/uci-defaults/10-pirate-radio-migrate"
+cp "$f/pirate-radio.defaults" "$ov/etc/uci-defaults/90-pirate-radio"
 chmod 755 "$ov/etc/init.d/pirate-radio" "$ov/usr/libexec/pirate-radio-job" \
 	"$ov/usr/sbin/pirate-radio" "$ov/www/cgi-bin/pirate-radio"
 

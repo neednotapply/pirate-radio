@@ -209,11 +209,15 @@ mount_dev() {
 
 	dir="$ROOT/$(drive_name "$dev" "$label")"
 	mkdir -p "$dir" || return 1
+	# Nothing on a drive may run (noexec, nosuid, nodev): uhttpd on port 8082 runs
+	# whatever is in <web root>/cgi-bin as root, and a drive's files are
+	# anyone's to write. The card's bind mount at /mnt/usb/microSD copies its
+	# source mount's flags, so it needs nothing of its own.
 	# Read-only if it won't mount for writing (an NTFS drive Windows didn't
 	# shut down cleanly, say)
-	if mount -t "$fs" -o "rw,noatime${o:+,$o}" "/dev/$dev" "$dir" 2> /dev/null; then
+	if mount -t "$fs" -o "rw,noatime,noexec,nosuid,nodev${o:+,$o}" "/dev/$dev" "$dir" 2> /dev/null; then
 		log "$dev ($type${label:+, $label}) plugged in: mounted at $dir"
-	elif mount -t "$fs" -o "ro${o:+,$o}" "/dev/$dev" "$dir" 2> /dev/null; then
+	elif mount -t "$fs" -o "ro,noexec,nosuid,nodev${o:+,$o}" "/dev/$dev" "$dir" 2> /dev/null; then
 		log "$dev ($type${label:+, $label}) plugged in: mounted read-only at $dir"
 	else
 		rmdir "$dir" 2> /dev/null

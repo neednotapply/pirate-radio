@@ -8,7 +8,7 @@ uci -q get fstab.pirateradio > /dev/null || uci -q batch <<-EOT
 	set fstab.pirateradio=mount
 	set fstab.pirateradio.target='/mnt/sdcard'
 	set fstab.pirateradio.label='PIRATERADIO'
-	set fstab.pirateradio.options='rw,noatime'
+	set fstab.pirateradio.options='rw,noatime,noexec,nosuid,nodev'
 	set fstab.pirateradio.enabled='1'
 	commit fstab
 EOT

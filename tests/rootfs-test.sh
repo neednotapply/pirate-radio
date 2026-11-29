@@ -1545,6 +1545,26 @@ sh /etc/uci-defaults/10-pirate-radio-migrate
 check "upgrade: a web receiver switched off since stays off" [ "$(uci get pirate-radio.websdr.enabled)" = 0 ]
 check "rename: the card folder setting follows" [ "$(uci get pirate-radio.storage.dir)" = pirate-radio ]
 check "rename: a card labelled SLATESDR still mounts" sh -c '[ "$(uci get fstab.sdcard_slatesdr.label)" = SLATESDR ] && ! uci -q get fstab.slatesdr'
+# Nothing on the card may run: its mounts get noexec, nosuid and nodev, once, keeping the other options
+check "noexec: a fresh install mounts the card with noexec, nosuid and nodev" grep -q "set fstab.pirateradio.options='rw,noatime,noexec,nosuid,nodev'" /etc/uci-defaults/90-pirate-radio
+check "noexec: the old card's mount (no options set) gets them" [ "$(uci get fstab.sdcard_slatesdr.options)" = rw,noexec,nosuid,nodev ]
+uci set fstab.pirateradio=mount
+uci set fstab.pirateradio.options='rw,noatime,sync'
+uci commit fstab
+sh /etc/uci-defaults/10-pirate-radio-migrate
+check "noexec: a card mount from before gets them added, keeping what was set" [ "$(uci get fstab.pirateradio.options)" = rw,noatime,sync,noexec,nosuid,nodev ]
+sh /etc/uci-defaults/10-pirate-radio-migrate
+check "noexec: once: a second run changes nothing" [ "$(uci get fstab.pirateradio.options)" = rw,noatime,sync,noexec,nosuid,nodev ]
+uci set fstab.pirateradio.options='nodev,rw,noexec,nosuid'
+uci commit fstab
+sh /etc/uci-defaults/10-pirate-radio-migrate
+check "noexec: a config that has them already is left alone, in its order" [ "$(uci get fstab.pirateradio.options)" = nodev,rw,noexec,nosuid ]
+uci set fstab.pirateradio.options='rw,noatime,noexec'
+uci commit fstab
+sh /etc/uci-defaults/10-pirate-radio-migrate
+check "noexec: one with some of them gets the rest" [ "$(uci get fstab.pirateradio.options)" = rw,noatime,noexec,nosuid,nodev ]
+uci -q delete fstab.pirateradio
+uci commit fstab
 check "rename: the card's file server keeps its settings" sh -c '[ "$(uci get uhttpd.pirateradio.listen_http)" = 0.0.0.0:8081 ] && ! uci -q get uhttpd.slatesdr'
 cp "$T/pirate-radio.now" /etc/config/pirate-radio
 uci -q delete fstab.sdcard_slatesdr
@@ -1725,13 +1745,13 @@ echo '/dev/sdf: UUID="77d1" TYPE="ext4"' > "$U/blk/sdf"
 mkdir -p "$U/mnt/usb/stale" "$U/mnt/usb/kept"
 : > "$U/mnt/usb/kept/file"
 pu scan
-check "usb: a flash drive is mounted under its label, for anyone to write" grep -q "^/dev/sdb1 $U/mnt/usb/My_Stick vfat rw,noatime,umask=0000,utf8,shortname=mixed,flush," "$U/mounts"
+check "usb: a flash drive is mounted under its label, for anyone to write" grep -q "^/dev/sdb1 $U/mnt/usb/My_Stick vfat rw,noatime,noexec,nosuid,nodev,umask=0000,utf8,shortname=mixed,flush," "$U/mounts"
 check "usb: the microSD card (fstab's) is left to block-mount" sh -c "! grep -q '^/dev/sda1 ' '$U/mounts'"
 check "usb: swap isn't mounted" sh -c "! grep -q '^/dev/sda2 ' '$U/mounts'"
 check "usb: a disk not on USB is left alone" sh -c "! grep -q '^/dev/sdd1 ' '$U/mounts'"
-check "usb: NTFS mounts with ntfs3; the same label gets a name of its own" grep -q "^/dev/sdc1 $U/mnt/usb/My_Stick_sdc1 ntfs3 rw,noatime," "$U/mounts"
-check "usb: a drive that won't mount for writing mounts read-only; a name ksmbd keeps is changed" grep -q "^/dev/sde1 $U/mnt/usb/GLOBAL_sde1 exfat ro," "$U/mounts"
-check "usb: a disk without partitions is mounted under its device's name" grep -q "^/dev/sdf $U/mnt/usb/sdf ext4 rw,noatime " "$U/mounts"
+check "usb: NTFS mounts with ntfs3; the same label gets a name of its own" grep -q "^/dev/sdc1 $U/mnt/usb/My_Stick_sdc1 ntfs3 rw,noatime,noexec,nosuid,nodev," "$U/mounts"
+check "usb: a drive that won't mount for writing mounts read-only; a name ksmbd keeps is changed" grep -q "^/dev/sde1 $U/mnt/usb/GLOBAL_sde1 exfat ro,noexec,nosuid,nodev," "$U/mounts"
+check "usb: a disk without partitions is mounted under its device's name" grep -q "^/dev/sdf $U/mnt/usb/sdf ext4 rw,noatime,noexec,nosuid,nodev " "$U/mounts"
 check "usb: a partitioned disk itself isn't mounted" sh -c "! grep -q '^/dev/sdb ' '$U/mounts'"
 check "usb: empty folders left behind are cleared, others kept" sh -c "[ ! -e '$U/mnt/usb/stale' ] && [ -f '$U/mnt/usb/kept/file' ]"
 check "usb: drives lists the four" [ "$(pu drives | wc -l)" = 4 ]
