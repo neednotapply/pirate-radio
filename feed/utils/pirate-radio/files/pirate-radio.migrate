@@ -35,8 +35,11 @@ fi
 # root, and the card (exFAT, every file executable) is writable from the network
 # while it is shared with no share password, so the card's file server on port
 # 8081 would run a file put there. The card's mounts get noexec, nosuid and
-# nodev, where they lack them, and keep any other option the user set. (This runs
-# before block-mount mounts at boot.)
+# nodev, where they lack them, and keep any other option the user set. This is
+# for the boots that follow: on this one block-mount may have mounted the card
+# already (it did, 2026-11-29: it mounts as soon as kmodloader has loaded
+# exFAT, before these scripts run), and pirate-usb noexec, from the card's
+# hotplug hook and pirate-usb's start, puts the flags on what is mounted.
 for s in pirateradio sdcard_slatesdr; do
 	uci -q get "fstab.$s" > /dev/null || continue
 	o=$(uci -q get "fstab.$s.options")

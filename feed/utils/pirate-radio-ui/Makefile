@@ -207,10 +207,7 @@ define Package/pirate-radio-ui/postinst
 	# Nothing on the card or a drive may run (noexec, nosuid, nodev): without a
 	# reboot, the card, drives and the card's share of them that are mounted now
 	# get the flags too (the rest get them when mounted)
-	mp=$$(uci -q get pirate-radio.storage.mountpoint); mp=$${mp:-/mnt/sdcard}
-	for m in $$mp $$(awk '$$2 ~ "^/mnt/usb/" { print $$2 }' /proc/mounts 2>/dev/null); do
-		grep -q " $$m " /proc/mounts 2>/dev/null && mount -o remount,noexec,nosuid,nodev "$$m" >/dev/null 2>&1
-	done
+	/usr/sbin/pirate-usb noexec >/dev/null 2>&1
 	[ -x /etc/init.d/pirate-mayhem ] && /etc/init.d/pirate-mayhem restart >/dev/null 2>&1
 	# A first look for Mayhem Mobile, without holding the install up
 	( /usr/sbin/pirate-mayhem check >/dev/null 2>&1 & )

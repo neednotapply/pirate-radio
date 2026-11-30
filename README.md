@@ -483,8 +483,8 @@ start, with a link to the copy wherever the card is mounted.
 if a radio is in too) and within a few seconds it is mounted at
 `/mnt/usb/<its label>` and shared (nothing on it, or on the microSD card, can be
 run: both are mounted `noexec,nosuid,nodev`, because their files are anyone's to
-write over the network or by plugging a drive in, and the file servers on ports
-8081 and 8082 would otherwise run a file put in a `cgi-bin` folder as root):
+write over the network or by plugging a drive in, and the card's file server on
+port 8081 would otherwise run a file put in its `cgi-bin` folder as root):
 
 - **On the network**, over SMB: `\\pirateradio.local\<label>` in Windows'
   File Explorer (the router also shows under Network), `smb://pirateradio.local`

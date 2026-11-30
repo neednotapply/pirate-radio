@@ -1611,8 +1611,8 @@ mkdir -p "$UM" "$U/blk" "$U/dev" "$U/mnt" "$U/run"
 export USB_T="$U"
 # Mocks: block info (canned per device), mount and umount (a fake
 # /proc/mounts), df, logger, the ksmbd and wsdd2 init scripts, ksmbd.adduser,
-# and the pirate-usb init script (a reload scans and shares, as its
-# start_service does).
+# and the pirate-usb init script (a reload scans, gives what is mounted
+# noexec, nosuid and nodev, and shares, as its start_service does).
 cat > "$UM/block" <<-'EOF'
 	#!/bin/sh
 	[ "$1" = info ] && [ -f "$USB_T/blk/${2#/dev/}" ] && cat "$USB_T/blk/${2#/dev/}"
@@ -1620,8 +1620,17 @@ cat > "$UM/block" <<-'EOF'
 EOF
 cat > "$UM/mount" <<-'EOF'
 	#!/bin/sh
-	# mount -t <fs> -o <options> <device> <folder>; mount -o bind <folder> <folder>
+	# mount -t <fs> -o <options> <device> <folder>; mount -o bind <folder> <folder>;
+	# mount -o remount,<flags> <folder> (the flags added to what is mounted there)
 	echo "mount $*" >> "$USB_T/calls"
+	case "$1 $2" in
+	"-o remount,"*)
+		awk -v d="$3" -v f="${2#remount,}" '$2 == d { $4 = $4 "," f; m = 1 } { print } END { exit !m }' \
+			"$PIRATE_MOUNTS" > "$PIRATE_MOUNTS.new" || { rm -f "$PIRATE_MOUNTS.new"; exit 32; }
+		mv "$PIRATE_MOUNTS.new" "$PIRATE_MOUNTS"
+		exit 0
+		;;
+	esac
 	if [ "$1 $2" = "-o bind" ]; then
 		l=$(awk -v s="$3" '$2 == s { print $1, $3, $4; exit }' "$PIRATE_MOUNTS")
 		[ -n "$l" ] || exit 32
@@ -1679,7 +1688,7 @@ EOF
 cat > "$UM/pirate-usb-init" <<-'EOF'
 	#!/bin/sh
 	echo "init $*" >> "$USB_T/calls"
-	[ "$1" = reload ] && pirate-usb scan && pirate-usb share
+	[ "$1" = reload ] && pirate-usb scan && pirate-usb noexec && pirate-usb share
 	exit 0
 EOF
 chmod +x "$UM"/*
@@ -1868,6 +1877,26 @@ pu scan
 pu status > "$U/status.json"
 check "usb card: not shared unless asked to" sh -c "! grep -q '^/dev/sda1 $U/mnt/usb/' '$U/mounts' && [ ! -e '$U/mnt/usb/microSD' ]"
 check "usb card: the status says it is in, not shared" [ "$(ujs '@.card') $(ujs '@.card_in')" = "false true" ]
+# Nothing on the card or a drive may run. block-mount mounted it without
+# noexec, nosuid and nodev (as at the first boot after an upgrade, which adds
+# them to fstab only after block-mount has mounted the card): noexec asks for
+# them alone, once (busybox's remount keeps the other options: checked on the
+# router); the drives have them already
+: > "$U/calls"
+pu noexec
+check "usb noexec: the card, mounted without them, is mounted again with noexec, nosuid and nodev; the drives are left alone" [ "$(cat "$U/calls")" = "mount -o remount,noexec,nosuid,nodev $U/sdcard" ]
+check "usb noexec: and says so" grep -q "$U/sdcard: mounted again with noexec, nosuid and nodev" "$U/log"
+: > "$U/calls"
+pu noexec
+check "usb noexec: once: run again, it mounts nothing" [ ! -s "$U/calls" ]
+# A drive with one of them missing (mounted by something else) gets them too
+mkdir -p "$U/mnt/usb/Other"
+echo "/dev/sdz1 $U/mnt/usb/Other ext4 rw,noexec,nodev 0 0" >> "$U/mounts"
+: > "$U/calls"
+pu noexec
+check "usb noexec: a drive with one of them missing gets them" [ "$(cat "$U/calls")" = "mount -o remount,noexec,nosuid,nodev $U/mnt/usb/Other" ]
+grep -v " $U/mnt/usb/Other " "$U/mounts" > "$U/mounts.new" && mv "$U/mounts.new" "$U/mounts"
+rmdir "$U/mnt/usb/Other"
 : > "$U/calls"
 pu set '' 1 > "$U/status.json"
 check "usb card: asked to, it is shared as microSD" sh -c "grep -qx 'mount -o bind $U/sdcard $U/mnt/usb/microSD' '$U/calls' && grep -q '^/dev/sda1 $U/mnt/usb/microSD exfat ' '$U/mounts' && grep -q \"name 'microSD'\" '$U/run/config/ksmbd'"
@@ -1900,12 +1929,18 @@ echo "/dev/sda1 $U/sdcard exfat rw,noatime 0 0" >> "$U/mounts"
 uhc() { : > "$U/calls"; uenv PIRATE_USB_ACTIVE="$U/active" "$@" sh /etc/hotplug.d/block/20-pirate-usb-card > /dev/null 2>&1; cat "$U/calls"; }
 o=$(uhc ACTION=add DEVNAME=sda1)
 check "usb card: mounted again by block-mount, it is shared again" sh -c "echo '$o' | grep -qx 'init reload' && grep -q '^/dev/sda1 $U/mnt/usb/microSD ' '$U/mounts' && grep -q \"name 'microSD'\" '$U/run/config/ksmbd'"
+check "usb card: its hook gave it noexec, nosuid and nodev first, so its share has them too" sh -c "echo '$o' | head -n 1 | grep -qx 'mount -o remount,noexec,nosuid,nodev $U/sdcard' && grep -q '^/dev/sda1 $U/mnt/usb/microSD exfat rw,noatime,noexec,nosuid,nodev ' '$U/mounts'"
 check "usb card: its hook ignores drives, a card shared already, and removals" [ -z "$(uhc ACTION=add DEVNAME=sdb1)$(uhc ACTION=add DEVNAME=sda1)$(uhc ACTION=remove DEVNAME=sda1)" ]
 : > "$U/calls"
 pu set '' 0 > "$U/status.json"
 check "usb card: turned off, it is unshared" sh -c "! grep -q '^/dev/sda1 $U/mnt/usb/' '$U/mounts' && [ ! -e '$U/mnt/usb/microSD' ] && [ ! -e '$U/run/card' ] && ! grep -q \"name 'microSD'\" '$U/run/config/ksmbd' && grep -q '^/dev/sda1 $U/sdcard ' '$U/mounts'"
 check "usb card: turned off, the status says so" [ "$(ujs '@.card') $(ujs '@.card_in') $(ujs '@.drives[@.name="microSD"].name')" = "false true " ]
 check "usb card: turned off, putting it in shares nothing" [ -z "$(uhc ACTION=add DEVNAME=sda1)" ]
+# At boot: block-mount mounts the card (without the flags, before the first
+# boot after an upgrade has put them in fstab) before pirate-usb has started
+awk -v d="$U/sdcard" '$2 == d { $4 = "rw,noatime" } { print }' "$U/mounts" > "$U/mounts.new" && mv "$U/mounts.new" "$U/mounts"
+o=$(uhc ACTION=add DEVNAME=sda1 PIRATE_USB_ACTIVE="$U/not-started")
+check "usb card: before pirate-usb has started, its hook still gives it noexec, nosuid and nodev" [ "$o" = "mount -o remount,noexec,nosuid,nodev $U/sdcard" ]
 
 check "usb rpcd: its methods" sh -c '/usr/libexec/rpcd/pirate.usb list | jsonfilter -e "@.set_password.password" | grep -qx str'
 check "usb rpcd: list" [ "$(echo '{"name":"My_Stick","path":"Photos"}' | uenv /usr/libexec/rpcd/pirate.usb call list | jsonfilter -e '@.entries[0].name')" = 2026 ]

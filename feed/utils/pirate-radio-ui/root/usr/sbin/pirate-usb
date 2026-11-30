@@ -41,6 +41,9 @@
 #   pirate-usb card_open           1 if the card is shared with no share password, else 0
 #   pirate-usb card_in <dev>       true if <dev> is the microSD card, just
 #                                  mounted, and to be shared (the hotplug hook)
+#   pirate-usb noexec              the card, its share and the drives mounted
+#                                  again with noexec, nosuid and nodev where
+#                                  they lack them
 
 . /usr/share/libubox/jshn.sh
 
@@ -209,10 +212,10 @@ mount_dev() {
 
 	dir="$ROOT/$(drive_name "$dev" "$label")"
 	mkdir -p "$dir" || return 1
-	# Nothing on a drive may run (noexec, nosuid, nodev): uhttpd on port 8082 runs
-	# whatever is in <web root>/cgi-bin as root, and a drive's files are
-	# anyone's to write. The card's bind mount at /mnt/usb/microSD copies its
-	# source mount's flags, so it needs nothing of its own.
+	# Nothing on a drive may run (noexec, nosuid, nodev): a drive's files are
+	# anyone's to write (see cmd_noexec). The card's bind mount at
+	# /mnt/usb/microSD copies the flags the card's mount has when it is made
+	# (cmd_noexec sees to both).
 	# Read-only if it won't mount for writing (an NTFS drive Windows didn't
 	# shut down cleanly, say)
 	if mount -t "$fs" -o "rw,noatime,noexec,nosuid,nodev${o:+,$o}" "/dev/$dev" "$dir" 2> /dev/null; then
@@ -253,6 +256,43 @@ cmd_remove() {
 # after block-mount's), and it is to be shared but isn't yet
 cmd_card_in() {
 	[ -n "$1" ] && [ "$(opt card 0)" = 1 ] && [ "$(card_dev)" = "$1" ] && [ -z "$(mount_of "$1")" ]
+}
+
+# Nothing on the card or a drive may run (noexec, nosuid, nodev): the card's
+# file server on port 8081 (uhttpd, the card as its web root) runs
+# <card>/cgi-bin as CGI, as root, and the card and drives are anyone's to
+# write until a share password is set. (The drives' server on 8082 has its CGI
+# folder moved to /.no-cgi, which no drive can be named; the flags keep a file
+# on a drive from running by any other way.) fstab and
+# mount_dev mount them so; this gives the flags to any mount of them that lacks
+# them, keeping its other options. block-mount may mount the card at boot
+# before the first boot after an upgrade has added the flags to fstab (it did,
+# 2026-11-29: the card mounts as soon as kmodloader has loaded exFAT, and the
+# first-boot scripts run after that), and the card's share is a bind mount,
+# which copies whatever the card had when it was made. Run by the card's
+# hotplug hook after block-mount's, at start, and when the package is
+# installed.
+cmd_noexec() {
+	local m o f
+	for m in "$(card_mp)" $(awk -v r="$ROOT/" 'index($2, r) == 1 { print $2 }' "$MOUNTS"); do
+		# The options of what is mounted there last (on top)
+		o=$(awk -v d="$m" '$2 == d { o = $4 } END { print o }' "$MOUNTS")
+		[ -n "$o" ] || continue
+		for f in noexec nosuid nodev; do
+			case ",$o," in
+			*",$f,"*) ;;
+			*)
+				if mount -o remount,noexec,nosuid,nodev "$m" 2> /dev/null; then
+					log "$m: mounted again with noexec, nosuid and nodev"
+				else
+					log "$m: could not mount it again with noexec, nosuid and nodev"
+				fi
+				break
+				;;
+			esac
+		done
+	done
+	return 0
 }
 
 cmd_scan() {
@@ -548,9 +588,10 @@ set) cmd_set "$2" "$3" ;;
 set_password) cmd_set_password ;;
 card_in) cmd_card_in "$2" ;;
 card_open) cmd_card_open ;;
+noexec) cmd_noexec ;;
 *)
 	echo "usage: pirate-usb add|remove <dev> | scan | drives | share [force] | unshare | unmount_all |" \
-		"status | list <name> [path] | eject <name> | set <enabled> [card] | set_password | card_in <dev> | card_open" >&2
+		"status | list <name> [path] | eject <name> | set <enabled> [card] | set_password | card_in <dev> | card_open | noexec" >&2
 	exit 1
 	;;
 esac

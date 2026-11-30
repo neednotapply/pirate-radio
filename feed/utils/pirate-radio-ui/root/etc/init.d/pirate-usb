@@ -20,6 +20,10 @@ ACTIVE=/var/run/pirate-usb.active
 start_service() {
 	: > "$ACTIVE"
 	"$TOOL" scan
+	# Before anything is shared: nothing on the card, its share or a drive
+	# may run, whatever mounted them (the card's own hotplug hook sees to it
+	# too, as block-mount mounts it)
+	"$TOOL" noexec
 	"$TOOL" share
 	[ -n "$("$TOOL" drives)" ] || return 0
 
