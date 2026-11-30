@@ -3497,6 +3497,13 @@ check "mayhem: the page can ask for the update" grep -q 'call("pirate.mayhem", "
 # First boot: the instance on 8443, the router's own pages on HTTP only, cron
 if [ -e /etc/config/uhttpd ]; then
 	mmcert=$MM/cert
+	# /etc/init.d/boot makes /var/lock before it runs the first-boot scripts, and
+	# this container has none: without it every procd init script stops as soon
+	# as rc.common loads procd.sh (its lock is an exec 1000> into /var/lock), so
+	# "enable" would make no link. It goes again after these checks, so that
+	# the tests below run as they always have.
+	mm_lock=
+	[ -d /var/lock ] || { mkdir -p /var/lock && mm_lock=made; }
 	# As an earlier version left it: an instance of uhttpd in UCI, and the old daily cron line
 	uci set uhttpd.mayhem=uhttpd
 	uci add_list uhttpd.mayhem.listen_https='0.0.0.0:8443'
@@ -3511,6 +3518,7 @@ if [ -e /etc/config/uhttpd ]; then
 	check "mayhem: first boot, run twice: exits cleanly" sh -c "PIRATE_CERT_DIR='$mmcert' sh /etc/uci-defaults/97-pirate-mayhem > /dev/null 2>&1"
 	check "mayhem: first boot: the server is no uhttpd instance in UCI (an earlier one is taken out)" [ -z "$(uci -q get uhttpd.mayhem)" ]
 	check "mayhem: first boot: the server is enabled" [ -e /etc/rc.d/S51pirate-mayhem ]
+	[ -z "$mm_lock" ] || rm -rf /var/lock
 	if [ -n "$(uci -q get dhcp.lan)" ]; then
 		check "mayhem: first boot, twice: the router's DNS has mayhem.lan, once" [ "$(uci -q get dhcp.lan.interface_name | tr ' ' '\n' | grep -cx mayhem.lan)" = 1 ]
 		check "mayhem: first boot: the bare domain an earlier version answered is not the router's any more" [ "$(uci -q get dhcp.lan.interface_name | tr ' ' '\n' | grep -cx router.example.com)" = 0 ]
