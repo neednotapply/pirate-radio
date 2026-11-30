@@ -10,9 +10,9 @@
  * for the stream loses frames, it never holds up the others or the radio.
  *
  * Besides that stream (Part 1 and 3), a client of the TLS port or the plain
- * one may take the HackRF's USB for itself, for Mayhem Mobile (Part 5): the
- * device side of that is usbpt.c, who may have it and what is said about it
- * is here.
+ * one may take the USB of the HackRF or the RTL-SDR for itself, for Mayhem
+ * Mobile (Part 5): the device side of that is usbpt.c, who may have it and
+ * what is said about it is here.
  *
  * This is free software, licensed under the MIT license.
  */
@@ -70,9 +70,9 @@
 #define RESTART_GAP_MS 500		/* between stopping its stream and starting it */
 #define READ_MS 20			/* the longest wait for samples: the loop's beat */
 #define IDLE_MS 250			/* the same, when nothing streams */
-#define USB_LIST_MS 2000		/* how often the HackRFs on the bus are looked for */
+#define USB_LIST_MS 2000		/* how often the radios on the bus are looked for */
 #define SWITCH_GAP_MS 30000		/* between two asks of a PortaPack to leave Mayhem mode */
-#define HANDED_MS 15000			/* after SIGUSR1 the HackRF is a job's: no usb_open for this long */
+#define HANDED_MS 15000			/* after SIGUSR1 the radio is a job's: no usb_open for this long */
 #define USB_PUMP_MAX 8			/* bulk transfers sent in one turn of the loop, at most */
 
 /* ---------- options ---------- */
@@ -82,6 +82,7 @@ static int opt_tls_port;		/* 0: no TLS listener */
 static const char *opt_cert_dir;
 static const char *opt_bind;
 static const char *opt_state_file;
+static const char *opt_usb_radio_file;	/* which radio Mayhem Mobile gets (Part 5) */
 static int opt_sim;
 static long opt_linger_ms = 5000;
 static int opt_max_clients = 4;
@@ -159,12 +160,14 @@ static struct {
 static int8_t framebuf[2 * FRAME_SAMPLES_MAX];
 static long long last_status;
 
-/* The USB pass-through (Part 5): who has the HackRF's USB, and how it goes.
+/* The USB pass-through (Part 5): who has the radio's USB, and how it goes.
    The device itself, open or kept open, is usbpt's (usbpt_is_open()). */
 static struct {
 	int owner;			/* the slot of the client that has it (-1: none) */
 	int pending;			/* the slot whose usb_open waits for the 2 s gap (-1: none) */
+	int pending_kind;		/* the radio it waits for */
 	long long pending_due;		/* when it may open */
+	int mayhem;			/* the radio Mayhem Mobile is set to: USB_HACKRF, USB_RTLSDR, -1: either */
 	int streaming;			/* bulk IN is read and sent */
 	uint32_t seq;			/* the next frame's number */
 	long long idle_since;		/* open, and nobody has it, since (0: never mind) */
@@ -183,6 +186,7 @@ static void client_drop(struct client *c, const char *why);
 static void device_close(const char *why);
 static void usb_client_gone(struct client *c);
 static void usb_device_close(const char *why);
+static void usb_drop(const char *reason);
 
 /* ---------- log: stderr, which procd sends to the system log ---------- */
 
@@ -203,6 +207,12 @@ static void logmsg(const char *fmt, ...)
 static const char *radio_name(const char *radio)
 {
 	return strcmp(radio, "hackrf") == 0 ? "HackRF" : "RTL-SDR";
+}
+
+/* A pass-through radio, as a person says it ("HackRF", "RTL-SDR"). */
+static const char *kind_name_long(int kind)
+{
+	return kind == USB_RTLSDR ? "RTL-SDR" : "HackRF";
 }
 
 static int same_hz(double a, double b)
@@ -830,7 +840,9 @@ static void cmd_open(struct client *c, const struct json_obj *o)
 	   for a while: it is let go, and the gap before it is opened again is the
 	   same 2 s as ever */
 	if (usbs.owner >= 0 || usbs.pending >= 0) {
-		send_error(c, "busy", "Mayhem Mobile has the HackRF");
+		snprintf(text, sizeof(text), "Mayhem Mobile has the %s",
+			kind_name_long(usbs.owner >= 0 ? usbpt_kind() : usbs.pending_kind));
+		send_error(c, "busy", text);
 		return;
 	}
 	if (usbpt_is_open())
@@ -1053,7 +1065,68 @@ static void send_usb_gone(struct client *c, const char *reason)
 	send_json(c, &b, 0);
 }
 
-/* The list as the subscribers have it: the HackRFs the latest look at the bus
+/* The radio Mayhem Mobile is set to (--usb-radio-file: `hackrf` or `rtlsdr` and
+   a newline; no file, or anything else, is either). Read again every time it
+   is wanted, so a choice made on the Receivers page holds within a scan. */
+static int usb_mayhem_setting(void)
+{
+	char line[32];
+	size_t n;
+	FILE *f;
+
+	if (!opt_usb_radio_file)
+		return -1;
+	f = fopen(opt_usb_radio_file, "r");
+	if (!f)
+		return -1;
+	if (!fgets(line, sizeof(line), f))
+		line[0] = '\0';
+	fclose(f);
+	n = strlen(line);
+	while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ' ||
+			 line[n - 1] == '\t'))
+		line[--n] = '\0';
+	if (strcmp(line, "hackrf") == 0)
+		return USB_HACKRF;
+	if (strcmp(line, "rtlsdr") == 0)
+		return USB_RTLSDR;
+	return -1;
+}
+
+/* Looks at the bus (and at which radio Mayhem Mobile is set to): the radios of
+   the other kind are not in the list when it is set to one. A page that has
+   (or waits for) a radio the setting now excludes loses it, as it does when it
+   is unplugged: told, the radio made safe and closed. */
+static void usb_scan_now(void)
+{
+	int i, k = 0;
+
+	usbpt_scan(&usbs.scan);
+	usbs.mayhem = usb_mayhem_setting();
+	if (usbs.mayhem >= 0) {
+		for (i = 0; i < usbs.scan.n; i++)
+			if (usbs.scan.dev[i].kind == usbs.mayhem)
+				usbs.scan.dev[k++] = usbs.scan.dev[i];
+		usbs.scan.n = k;
+	}
+	usbs.list_at = mono_ms();
+	if (usbs.mayhem >= 0 &&
+	    ((usbs.owner >= 0 && usbpt_is_open() && usbpt_kind() != usbs.mayhem) ||
+	     (usbs.owner < 0 && usbs.pending >= 0 && usbs.pending_kind != usbs.mayhem)))
+		usb_drop("Mayhem Mobile is set to the other radio");
+}
+
+static int usb_scan_has(int kind)
+{
+	int i;
+
+	for (i = 0; i < usbs.scan.n; i++)
+		if (usbs.scan.dev[i].kind == kind)
+			return 1;
+	return 0;
+}
+
+/* The list as the subscribers have it: the radios the latest look at the bus
    found, each busy when the bridge has the radio for anybody (the Listen page
    on either radio, or Mayhem Mobile). */
 static int usb_handed(void)
@@ -1070,16 +1143,27 @@ static void usb_list_build(struct sbuf *b)
 	for (i = 0; i < usbs.scan.n; i++) {
 		if (i)
 			sb_puts(b, ",");
-		sb_puts(b, "{\"radio\":\"hackrf\",\"label\":");
+		sb_puts(b, "{\"radio\":\"");
+		sb_puts(b, usbpt_kind_name(usbs.scan.dev[i].kind));
+		sb_puts(b, "\",\"label\":");
 		sb_str(b, usbs.scan.dev[i].label);
 		sb_puts(b, ",\"serial\":");
 		sb_str(b, usbs.scan.dev[i].serial);
 		sb_puts(b, ",\"busy\":");
 		sb_puts(b, busy ? "true" : "false");
+		sb_puts(b, ",\"vendorId\":");
+		sb_int(b, (unsigned long)usbs.scan.dev[i].vendor);
+		sb_puts(b, ",\"productId\":");
+		sb_int(b, (unsigned long)usbs.scan.dev[i].product);
 		sb_puts(b, "}");
 	}
 	sb_puts(b, "],\"portapack_mayhem\":");
 	sb_puts(b, usbs.scan.portapack_mayhem ? "true" : "false");
+	sb_puts(b, ",\"mayhem_radio\":");
+	if (usbs.mayhem >= 0)
+		sb_str(b, usbpt_kind_name(usbs.mayhem));
+	else
+		sb_puts(b, "null");
 	sb_puts(b, "}");
 }
 
@@ -1092,10 +1176,8 @@ static void usb_list_send(int rescan, struct client *only)
 	struct sbuf b;
 	int i, changed;
 
-	if (rescan) {
-		usbpt_scan(&usbs.scan);
-		usbs.list_at = mono_ms();
-	}
+	if (rescan)
+		usb_scan_now();
 	sb_init(&b, buf, sizeof(buf));
 	usb_list_build(&b);
 	if (b.bad) {
@@ -1117,18 +1199,21 @@ static void usb_list_send(int rescan, struct client *only)
 	}
 }
 
-/* Lets go of the HackRF itself. Never while somebody has it: usb_drop or
+/* Lets go of the radio itself. Never while somebody has it: usb_drop or
    usb_release_owner come first. */
 static void usb_device_close(const char *why)
 {
+	const char *name;
+
 	if (!usbpt_is_open())
 		return;
+	name = usbpt_kind_name(usbpt_kind());
 	usbs.streaming = 0;
-	usbpt_close();			/* off, antenna off, interface released, closed */
+	usbpt_close();			/* made safe, interface released, closed */
 	dev.closed_at = mono_ms();	/* the 2 s before any device is opened start here */
 	usbs.idle_since = 0;
 	state_clear();
-	logmsg("hackrf: closed (%s)", why);
+	logmsg("%s: closed (%s)", name, why);
 	usb_list_send(0, NULL);
 }
 
@@ -1138,6 +1223,7 @@ static void usb_device_close(const char *why)
 static void usb_drop(const char *reason)
 {
 	int owner = usbs.owner, pending = usbs.pending;
+	const char *name = usbpt_kind_name(usbpt_is_open() ? usbpt_kind() : usbs.pending_kind);
 
 	usbs.owner = usbs.pending = -1;
 	usbs.streaming = 0;
@@ -1145,14 +1231,15 @@ static void usb_drop(const char *reason)
 		send_usb_gone(&clients[owner], reason);
 	if (pending >= 0 && clients[pending].state == ST_OPEN)
 		send_error(&clients[pending], "nodevice", reason);
-	logmsg("hackrf: %s", reason);
+	logmsg("%s: %s", name, reason);
 	usb_device_close(reason);
 	usb_list_send(0, NULL);
 }
 
 /* The client that had the device lets go (usb_close, or it left): the device
-   is left with the transceiver and antenna power off and kept open for
-   --linger seconds, for a page that comes back. */
+   is left safe (a HackRF with the transceiver and antenna power off, an
+   RTL-SDR with its bias tee off) and kept open for --linger seconds, for a
+   page that comes back. */
 static void usb_release_owner(const char *why)
 {
 	if (usbs.owner < 0)
@@ -1161,7 +1248,7 @@ static void usb_release_owner(const char *why)
 	usbs.streaming = 0;
 	usbpt_release();
 	usbs.idle_since = mono_ms();
-	logmsg("hackrf: let go (%s), kept open", why);
+	logmsg("%s: let go (%s), kept open", usbpt_kind_name(usbpt_kind()), why);
 	usb_list_send(0, NULL);
 }
 
@@ -1255,25 +1342,25 @@ static void usb_send_open(struct client *c, const struct usb_devinfo *dip)
 }
 
 /* The device is opened for c: answered with what it is. */
-static void usb_finish_open(struct client *c)
+static void usb_finish_open(struct client *c, int kind)
 {
 	struct usb_devinfo di;
 	char err[USB_ERR_LEN], text[USB_ERR_LEN + 32];
 
-	if (usbpt_open(&di, err) != 0) {
+	if (usbpt_open(kind, &di, err) != 0) {
 		dev.closed_at = mono_ms();	/* it may have been open for a moment */
-		logmsg("hackrf: %s", err);
-		snprintf(text, sizeof(text), "the HackRF: %s", err);
+		logmsg("%s: %s", usbpt_kind_name(kind), err);
+		snprintf(text, sizeof(text), "the %s: %s", kind_name_long(kind), err);
 		send_error(c, "nodevice", text);
 		return;
 	}
 	usbs.owner = slot_of(c);
 	usbs.streaming = 0;
 	usbs.idle_since = 0;
-	state_write("hackrf");
-	size_sndbuf_rate(c, 2e6);
+	state_write(usbpt_kind_name(kind));
+	size_sndbuf_rate(c, kind == USB_RTLSDR ? usbpt_rate() : 2e6);
 	usb_send_open(c, &di);
-	logmsg("hackrf: %s has it (%s)", c->addr, di.serial);
+	logmsg("%s: %s has it (%s)", usbpt_kind_name(kind), c->addr, di.serial);
 	usb_list_send(0, NULL);
 }
 
@@ -1286,23 +1373,37 @@ static void cmd_usb_list(struct client *c)
 static void cmd_usb_open(struct client *c, const struct json_obj *o)
 {
 	const struct json_field *radio = json_get(o, "radio");
-	char text[96];
+	char text[160];
 	long long due;
-	int me = slot_of(c);
+	int me = slot_of(c), kind;
 
-	if (!radio || radio->type != JSON_STRING || strcmp(radio->str, "hackrf") != 0) {
-		send_error(c, "badrequest", "usb_open: radio is \"hackrf\"");
+	if (!radio || radio->type != JSON_STRING ||
+	    (strcmp(radio->str, "hackrf") != 0 && strcmp(radio->str, "rtlsdr") != 0)) {
+		send_error(c, "badrequest", "usb_open: radio is \"hackrf\" or \"rtlsdr\"");
 		return;
 	}
+	kind = strcmp(radio->str, "rtlsdr") == 0 ? USB_RTLSDR : USB_HACKRF;
 	if (usbs.owner == me) {
 		struct usb_devinfo di;
 
 		/* it is this client's already: the same answer again, and nothing changes
 		   (a stream that runs goes on running) */
-		if (usbpt_info(&di) == 0)
+		if (usbpt_info(&di) != 0) {
+			send_error(c, "nodevice", "the radio is not open");
+		} else if (usbpt_kind() != kind) {
+			snprintf(text, sizeof(text), "this client has the %s already: one radio at a time",
+				kind_name_long(usbpt_kind()));
+			send_error(c, "busy", text);
+		} else {
 			usb_send_open(c, &di);
-		else
-			send_error(c, "nodevice", "the HackRF is not open");
+		}
+		return;
+	}
+	usbs.mayhem = usb_mayhem_setting();
+	if (usbs.mayhem >= 0 && usbs.mayhem != kind) {
+		snprintf(text, sizeof(text), "Mayhem Mobile is set to use the %s: change it on the Receivers page",
+			kind_name_long(usbs.mayhem));
+		send_error(c, "nodevice", text);
 		return;
 	}
 	if (usb_handed()) {
@@ -1310,11 +1411,14 @@ static void cmd_usb_open(struct client *c, const struct json_obj *o)
 		return;
 	}
 	if (usbs.owner >= 0) {
-		send_error(c, "busy", "another Mayhem Mobile has the HackRF");
+		snprintf(text, sizeof(text), "another Mayhem Mobile has the %s", kind_name_long(usbpt_kind()));
+		send_error(c, "busy", text);
 		return;
 	}
 	if (usbs.pending >= 0) {
-		send_error(c, "busy", "the HackRF is being opened for somebody else");
+		snprintf(text, sizeof(text), "the %s is being opened for somebody else",
+			kind_name_long(usbs.pending_kind));
+		send_error(c, "busy", text);
 		return;
 	}
 	if (n_streaming > 0) {
@@ -1323,33 +1427,36 @@ static void cmd_usb_open(struct client *c, const struct json_obj *o)
 		return;
 	}
 
-	usbpt_scan(&usbs.scan);
-	usbs.list_at = mono_ms();
-	if (usbpt_is_open() && usbs.scan.n == 0)
-		usb_device_close("it was unplugged");	/* a kept-open handle to a device that went */
+	usb_scan_now();
+	/* a radio kept open for a page that comes back, and gone from the bus since or not
+	   the one asked for: let go of (the 2 s before the next open are kept) */
+	if (usbpt_is_open() && (usbpt_kind() != kind || !usb_scan_has(usbpt_kind())))
+		usb_device_close(usbpt_kind() != kind ? "the other radio is asked for" : "it was unplugged");
 	if (usbpt_is_open()) {
-		usb_finish_open(c);		/* kept open for a page that comes back: at once */
+		usb_finish_open(c, kind);	/* kept open for a page that comes back: at once */
 		return;
 	}
-	if (usbs.scan.n == 0) {
-		if (usbs.scan.portapack_mayhem) {
+	if (!usb_scan_has(kind)) {
+		if (kind == USB_HACKRF && usbs.scan.portapack_mayhem) {
 			(void)portapack_switch();
 			send_error(c, "switching", "a PortaPack in Mayhem mode is plugged in: it is being "
 				"switched to HackRF mode; the list shows the HackRF when it is back");
 		} else {
-			send_error(c, "nodevice", "no HackRF is plugged into the router");
+			snprintf(text, sizeof(text), "no %s is plugged into the router", kind_name_long(kind));
+			send_error(c, "nodevice", text);
 		}
 		return;
 	}
 	if (dev.h)
-		device_close("Mayhem Mobile takes the HackRF");	/* only kept open: nobody listens */
+		device_close("Mayhem Mobile takes the radio");	/* only kept open: nobody listens */
 
 	/* at least 2 s since any device was closed; the answer is given when it opens */
 	due = dev.closed_at ? dev.closed_at + REOPEN_GAP_MS : 0;
 	if (due <= mono_ms()) {
-		usb_finish_open(c);
+		usb_finish_open(c, kind);
 	} else {
 		usbs.pending = me;
+		usbs.pending_kind = kind;
 		usbs.pending_due = due;
 	}
 }
@@ -1360,9 +1467,9 @@ static void cmd_usb_switch(struct client *c)
 {
 	const char *state = "none";
 
-	usbpt_scan(&usbs.scan);
-	usbs.list_at = mono_ms();
-	if (usbs.scan.n == 0 && usbs.scan.portapack_mayhem) {
+	usb_scan_now();
+	/* (set to the RTL-SDR, a PortaPack is not switched: nobody asked for a HackRF) */
+	if (usbs.scan.n == 0 && usbs.scan.portapack_mayhem && usbs.mayhem != USB_RTLSDR) {
 		int r = portapack_switch();
 
 		if (r < 0) {
@@ -1404,7 +1511,7 @@ static void cmd_ctrl(struct client *c, const struct json_obj *o)
 	int in, request, value, windex, len = 0, got = 0, rc, me = slot_of(c);
 
 	if (usbs.owner != me || !usbpt_is_open()) {
-		send_error(c, "badrequest", "ctrl: open the HackRF first (usb_open)");
+		send_error(c, "badrequest", "ctrl: open a radio first (usb_open)");
 		return;
 	}
 	if (!fid || fid->type != JSON_NUMBER) {
@@ -1451,10 +1558,14 @@ static void cmd_ctrl(struct client *c, const struct json_obj *o)
 	sb_init(&b, out, sizeof(out));
 	sb_puts(&b, "{\"type\":\"ctrl\",\"id\":");
 	sb_num(&b, fid->num);
-	if (!usbpt_allowed(in, request, value, len)) {
+	if (!usbpt_allowed(usbpt_kind(), in, request, value, windex, len)) {
 		/* never sent to the device */
-		sb_puts(&b, ",\"status\":\"refused\",\"message\":\"not let through: transmitting, and writing "
-			"the radio's firmware, are off here\"}");
+		if (usbpt_kind() == USB_RTLSDR)
+			sb_puts(&b, ",\"status\":\"refused\",\"message\":\"not let through: only receiving is allowed "
+				"here, and the dongle's EEPROM and ROM are off limits\"}");
+		else
+			sb_puts(&b, ",\"status\":\"refused\",\"message\":\"not let through: transmitting, and writing "
+				"the radio's firmware, are off here\"}");
 		send_json(c, &b, 0);
 		return;
 	}
@@ -1485,7 +1596,7 @@ static void cmd_ctrl(struct client *c, const struct json_obj *o)
 
 		snprintf(why, sizeof(why), "%s", err);
 		usb_drop(why);
-	} else if (rc == USB_CTRL_OK && !in && request == 1) {
+	} else if (rc == USB_CTRL_OK && !in && usbpt_kind() == USB_HACKRF && request == 1) {
 		/* the transceiver switched: the stream starts after the request went
 		   through, and stops (its transfers cancelled) after it did */
 		if (value == 1 && !usbs.streaming) {
@@ -1504,7 +1615,10 @@ static void cmd_ctrl(struct client *c, const struct json_obj *o)
 			usbpt_stream_stop();
 			usbs.streaming = 0;
 		}
-	} else if (rc == USB_CTRL_OK && !in && request == 6 && len == 8) {
+	} else if (rc == USB_CTRL_OK && !in && usbpt_kind() == USB_RTLSDR && windex == 0x0011 && len == 2) {
+		/* the resampler's ratio, perhaps: the socket's room follows the stream's rate */
+		size_sndbuf_rate(c, usbpt_rate());
+	} else if (rc == USB_CTRL_OK && !in && usbpt_kind() == USB_HACKRF && request == 6 && len == 8) {
 		/* SAMPLE_RATE_SET: frequency and divider, little-endian; the socket's
 		   room follows the stream's rate */
 		uint32_t fr = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) |
@@ -1514,6 +1628,43 @@ static void cmd_ctrl(struct client *c, const struct json_obj *o)
 
 		if (div != 0)
 			size_sndbuf_rate(c, (double)fr / (double)div);
+	}
+}
+
+/* bulk: an RTL-SDR's stream has no start among the requests let through, so
+   the client says when. (A HackRF's follows its transceiver mode: ignored.) */
+static void cmd_bulk(struct client *c, const struct json_obj *o)
+{
+	const struct json_field *on = json_get(o, "on");
+	char err[USB_ERR_LEN] = "";
+
+	if (usbs.owner != slot_of(c) || !usbpt_is_open()) {
+		send_error(c, "badrequest", "bulk: open a radio first (usb_open)");
+		return;
+	}
+	if (!on || on->type != JSON_BOOL) {
+		send_error(c, "badrequest", "bulk: on is true or false");
+		return;
+	}
+	if (usbpt_kind() != USB_RTLSDR)
+		return;
+	if (on->num != 0) {
+		if (usbs.streaming)
+			return;
+		if (usbpt_stream_start(err) != 0) {
+			char why[USB_ERR_LEN + 40];
+
+			snprintf(why, sizeof(why), "the radio's stream did not start: %s", err);
+			usb_drop(why);
+			return;
+		}
+		usbs.streaming = 1;
+		usbs.seq = 0;
+		usbs.last_data = mono_ms();
+		c->discont = 0;
+	} else if (usbs.streaming) {
+		usbpt_stream_stop();
+		usbs.streaming = 0;
 	}
 }
 
@@ -1605,7 +1756,7 @@ static void usb_timers(long long now)
 
 		usbs.pending = -1;
 		if (c->state == ST_OPEN)
-			usb_finish_open(c);
+			usb_finish_open(c, usbs.pending_kind);
 	}
 	if (usbpt_is_open() && usbs.owner < 0 && usbs.pending < 0) {
 		if (!usbs.idle_since)
@@ -1619,7 +1770,7 @@ static void usb_timers(long long now)
 	if (subscribed && now - usbs.list_at >= USB_LIST_MS)
 		usb_list_send(1, NULL);
 	if (usbs.streaming && now - usbs.last_data > WATCHDOG_MS) {
-		logmsg("hackrf: no transfer completed for %d s", WATCHDOG_MS / 1000);
+		logmsg("%s: no transfer completed for %d s", usbpt_kind_name(usbpt_kind()), WATCHDOG_MS / 1000);
 		usb_drop("the radio stopped answering");
 	}
 }
@@ -1676,6 +1827,8 @@ static void handle_command(struct client *c, const char *text, size_t len)
 		cmd_usb_switch(c);
 	else if (strcmp(cmd->str, "usb_close") == 0)
 		cmd_usb_close(c);
+	else if (strcmp(cmd->str, "bulk") == 0)
+		cmd_bulk(c, &o);
 	else
 		send_error(c, "badrequest", "unknown cmd");
 }
@@ -2257,16 +2410,18 @@ static void timers(void)
 static void usage(FILE *f)
 {
 	fputs("usage: pirate-websdr [--port 8073] [--tls-port N --cert-dir DIR] [--bind ADDR]\n"
-	      "                     [--state-file PATH] [--sim] [--linger SEC] [--max-clients N]\n"
-	      "                     [--any-origin] [--verbose]\n"
+	      "                     [--usb-radio-file PATH] [--state-file PATH] [--sim]\n"
+	      "                     [--linger SEC] [--max-clients N] [--any-origin] [--verbose]\n"
 	      "\n"
 	      "The radio's samples for the web interface's Listen page, over a WebSocket,\n"
-	      "and the HackRF's USB for Mayhem Mobile.\n"
+	      "and the USB of the HackRF or the RTL-SDR for Mayhem Mobile.\n"
 	      "  --port N          the port to listen on (8073)\n"
 	      "  --tls-port N      also listen for WebSockets over TLS on this port (needs --cert-dir)\n"
 	      "  --cert-dir DIR    server.crt and server.key (PEM) are in DIR, and domain, if there is\n"
 	      "                    one: the user's domain, whose mayhem. name is a page of ours\n"
 	      "  --bind ADDR       one address to listen on (every address)\n"
+	      "  --usb-radio-file PATH  the radio Mayhem Mobile gets: hackrf or rtlsdr and a newline\n"
+	      "                    (no file: either), read again whenever it is wanted\n"
 	      "  --state-file PATH while a radio is open: a file holding its kind\n"
 	      "  --sim             a simulated radio stands in for the real ones\n"
 	      "  --linger SEC      keep the radio open this long after the last listener (5)\n"
@@ -2322,6 +2477,9 @@ static int parse_args(int argc, char **argv)
 		} else if (strcmp(a, "--state-file") == 0) {
 			opt_state_file = v;
 			i++;
+		} else if (strcmp(a, "--usb-radio-file") == 0) {
+			opt_usb_radio_file = v;
+			i++;
 		} else if (strcmp(a, "--linger") == 0) {
 			double s = strtod(v, &e);
 
@@ -2363,6 +2521,7 @@ int main(int argc, char **argv)
 #endif
 	usbpt_init(opt_sim);			/* the simulated HackRF too, with --sim */
 	usbs.owner = usbs.pending = -1;
+	usbs.mayhem = -1;
 	usbs.handed_ms = HANDED_MS;
 	if (getenv("PIRATE_WEBSDR_HANDED_MS"))		/* for the tests */
 		usbs.handed_ms = atoll(getenv("PIRATE_WEBSDR_HANDED_MS"));

@@ -164,7 +164,8 @@ job_soapy_server() {
 # raw samples into a WebSocket and takes the tuning back; the browser does the
 # signal processing. Like the SoapySDR server it holds no radio until a page
 # asks for one. The state file names the radio it holds, so that pirate.sdr
-# can ask for it back when a job wants that radio.
+# can ask for it back when a job wants that radio. It also hands the HackRF's
+# or the RTL-SDR's USB to Mayhem Mobile (DESIGN.md, Part 5).
 job_websdr() {
 	local port
 	config_get port "$JOB" port 8073
@@ -173,8 +174,11 @@ job_websdr() {
 	# The TLS port is for Mayhem Mobile (an https page, which a browser lets
 	# open only wss://): its certificate is pirate-cert's, which may not exist
 	# yet; the bridge listens regardless and picks the pair up when it appears.
+	# --usb-radio-file is the radio Mayhem Mobile is set to (the Receivers page
+	# writes it: hackrf or rtlsdr, no file for either); the bridge reads it
+	# again whenever it is wanted, so a choice needs no restart.
 	exec pirate-websdr --port "$port" --tls-port 8074 --cert-dir /etc/pirate-cert \
-		--state-file "$PIRATE_STATE/websdr" $EXTRA
+		--usb-radio-file /etc/pirate-mayhem/radio --state-file "$PIRATE_STATE/websdr" $EXTRA
 }
 
 job_rtl_tcp() {

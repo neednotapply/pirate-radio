@@ -2,7 +2,8 @@
 # Builds pirate-websdr for this machine with its simulated radio only (no
 # SoapySDR needed) and runs the protocol tests against it (test_bridge.py), and
 # the TLS port and the USB pass-through for Mayhem Mobile against its simulated
-# HackRF (test_usb.py; needs openssl's headers and command for the TLS part):
+# HackRF and RTL-SDR (test_usb.py; needs openssl's headers and command for the
+# TLS part):
 #
 #   sh tests/websdr/run.sh [--only <part of a test's name>]
 #
@@ -33,7 +34,7 @@ cp "$src"/*.c "$src"/*.h "$src"/Makefile "$build/plain/"
 cp "$src"/*.c "$src"/*.h "$src"/Makefile "$build/san/"
 
 # TLS (OpenSSL) is built in where its headers are, and then tested as well;
-# the USB pass-through is tested here through its simulated HackRF, so these
+# the USB pass-through is tested here through its simulated radios, so these
 # builds are USB=0 (no libusb); one more build below has the libusb code in.
 tls=0
 if printf '#include <openssl/ssl.h>\n' | $cc -E -x c - > /dev/null 2>&1; then
@@ -57,7 +58,8 @@ fi
 python3 "$here/test_bridge.py" --bin "$build/plain/pirate-websdr" "$@"
 
 # Mayhem Mobile's way in (Part 5): the USB pass-through against the simulated
-# HackRF, over ws:// and, with TLS built, wss:// (a throwaway certificate).
+# HackRF and RTL-SDR, over ws:// and, with TLS built, wss:// (a throwaway
+# certificate), and --usb-radio-file.
 if [ "$tls" = 1 ]; then
 	python3 "$here/test_usb.py" --bin "$build/plain/pirate-websdr" --tls "$@"
 else
@@ -66,7 +68,8 @@ else
 fi
 
 # The libusb backend, compiled in (and linked) at least once: its tests need a
-# HackRF, which only the sysfs part below has a stand-in for. And the builds
+# HackRF or an RTL-SDR, which only the sysfs part below has a stand-in for (the
+# listing of both, from a made-up sysfs). And the builds
 # without TLS and without libusb, which have stubs where those would be.
 if [ "$usb" = 1 ]; then
 	mkdir "$build/usb"

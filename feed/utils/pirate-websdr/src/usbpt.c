@@ -1,9 +1,10 @@
 /*
- * The USB pass-through's device side (DESIGN.md, Part 5): a HackRF, opened
- * with libusb for one client's control transfers and its bulk IN stream, or
- * (--sim) a simulated one that answers as a HackRF One would and streams the
- * same simulated band as the Listen page's --sim radio. main.c decides who
- * may have it and talks to the clients; this file only knows the device.
+ * The USB pass-through's device side (DESIGN.md, Part 5): a HackRF or an
+ * RTL-SDR, opened with libusb for one client's control transfers and its bulk
+ * IN stream, or (--sim) a simulated one of either, which answers as the real
+ * thing would and streams the same simulated band as the Listen page's --sim
+ * radio. main.c decides who may have it and talks to the clients; this file
+ * only knows the device.
  *
  * libusb in the poll() loop: its file descriptors are kept up to date through
  * the added/removed notifiers and handed to main.c to poll() with the
@@ -41,6 +42,13 @@
 #define STOP_WAIT_MS 1000	/* for cancelled transfers to come back */
 #define FAILS_MAX 20		/* transfers failing one after the other, then it has failed */
 #define SIM_RATE_MAX 9600000.0	/* the simulated band's pattern is made for this much at most */
+#define RTL_XTAL 28800000.0	/* the RTL2832U's crystal: the resampler's ratio is against this */
+#define RTL_DEFAULT_RSAMP 0x03000000u	/* the ratio for 2.4 Msps */
+#define RTL_SYSB 2		/* the system block, and the GPIO pins among it */
+#define RTL_GPO 0x3001
+#define RTL_GPOE 0x3003
+#define RTL_GPD 0x3004
+#define RTL_BIAS_PIN 0		/* the bias tee: GPIO 0, as in librtlsdr */
 
 #ifdef WITH_USB
 /* One bulk transfer: its own number, and the stream it was made for. */
@@ -54,6 +62,7 @@ struct bx {
 
 static struct {
 	int sim;
+	int kind;		/* USB_HACKRF or USB_RTLSDR: what is open (when open) */
 	int open;		/* the device is held (claimed or kept open) */
 	int claimed;
 	int streaming;
@@ -70,6 +79,15 @@ static struct {
 	int lna, vga, amp, ant, mode;
 	int fill, ready;
 	unsigned char chunk[USB_CHUNK];
+
+	/* an RTL-SDR, simulated or not: the resampler's ratio (28.8 MHz times 2^22
+	   over it is the sample rate), the app's FIFO reset under way (between its
+	   two writes), the bulk stream stopped for it (still "on" for main.c), and,
+	   simulated, its pins */
+	unsigned rs_hi, rs_lo;
+	int fifo_reset;
+	int paused;
+	unsigned char gpo, gpoe, gpd;
 
 #ifdef WITH_USB
 	libusb_context *ctx;
@@ -99,9 +117,29 @@ int usbpt_init(int sim)
 	return 0;
 }
 
+const char *usbpt_kind_name(int kind)
+{
+	return kind == USB_RTLSDR ? "rtlsdr" : "hackrf";
+}
+
 const char *usbpt_error(void)
 {
 	return u.err;
+}
+
+static const char *kind_label(int kind)
+{
+	return kind == USB_RTLSDR ? "RTL-SDR" : "HackRF";
+}
+
+int usbpt_kind(void)
+{
+	return u.open ? u.kind : -1;
+}
+
+double usbpt_rate(void)
+{
+	return u.rate;
 }
 
 int usbpt_is_open(void)
@@ -114,10 +152,56 @@ int usbpt_streaming(void)
 	return u.streaming;
 }
 
+/* The USB block's registers the driver touches (USB_SYSCTL, USB_EPA_CTL,
+   USB_EPA_MAXPKT), and the system block's (DEMOD_CTL, the GPIO pins GPO, GPOE
+   and GPD, DEMOD_CTL_1): the register is in value. */
+static int rtl_usb_reg(int value)
+{
+	return value == 0x2000 || value == 0x2148 || value == 0x2158;
+}
+
+static int rtl_sys_reg(int value)
+{
+	return value == 0x3000 || value == 0x3001 || value == 0x3003 || value == 0x3004 || value == 0x300b;
+}
+
+/* What the app's RTL-SDR driver (rtlsdr.ts, a port of librtlsdr) sends while
+   receiving, and nothing else: request 0, the register block or demodulator
+   page in index, the register (or the I2C address) in value. Above all not
+   the I2C bus's other addresses (the EEPROM, 0xA0, keeps the dongle's USB ids
+   and strings across power), nor the tuner, ROM and IR blocks (3, 4, 5), nor
+   a register of the USB or system block the driver has no use for (the
+   system block's reset and clock registers, the USB block's configuration). */
+static int rtl_allowed(int in, int request, int value, int index, int len)
+{
+	if (request != 0)
+		return 0;
+	if (in) {
+		if (index >= 0x0000 && index <= 0x000f)	/* a demodulator page: register * 256 + 0x20 */
+			return (value & 0xff) == 0x20 && (len == 1 || len == 2);
+		if (index == 0x0100)			/* the USB block */
+			return rtl_usb_reg(value) && (len == 1 || len == 2);
+		if (index == 0x0200)			/* the system block */
+			return rtl_sys_reg(value) && (len == 1 || len == 2);
+		if (index == 0x0600)			/* a read on the I2C bus: the tuner */
+			return (value == 0x34 || value == 0x74) && len >= 1 && len <= 32;
+		return 0;
+	}
+	if (index >= 0x0010 && index <= 0x001f)
+		return (value & 0xff) == 0x20 && (len == 1 || len == 2);
+	if (index == 0x0110)
+		return rtl_usb_reg(value) && (len == 1 || len == 2);
+	if (index == 0x0210)
+		return rtl_sys_reg(value) && (len == 1 || len == 2);
+	if (index == 0x0610)				/* a write on the I2C bus: the tuner */
+		return (value == 0x34 || value == 0x74) && len >= 1 && len <= 8;
+	return 0;
+}
+
 /* What the app's driver (hackrf.ts) sends while receiving, and nothing else:
    each request in one direction, with one length. The rest (SET_TXVGA_GAIN,
    firmware writes, anything unknown) is not let through. */
-int usbpt_allowed(int in, int request, int value, int len)
+static int hackrf_allowed(int in, int request, int value, int len)
 {
 	if (len < 0)
 		return 0;
@@ -152,6 +236,15 @@ int usbpt_allowed(int in, int request, int value, int len)
 	}
 }
 
+int usbpt_allowed(int kind, int in, int request, int value, int index, int len)
+{
+	if (len < 0)
+		return 0;
+	if (kind == USB_RTLSDR)
+		return rtl_allowed(in, request, value, index, len);
+	return hackrf_allowed(in, request, value, len);
+}
+
 int usbpt_info(struct usb_devinfo *info)
 {
 	if (!u.open)
@@ -182,6 +275,32 @@ static int hackrf_pid(long pid)
 	return pid == 0x6089 || pid == 0x604b || pid == 0xcc15;
 }
 
+/* The ids the app's RTL-SDR driver knows (rtlsdr.ts, RTLSDR_FILTERS). */
+static int rtl_ids(long vid, long pid)
+{
+	static const struct { long vid, pid; } ids[] = {
+		{ 0x0bda, 0x2832 }, { 0x0bda, 0x2838 }, { 0x0ccd, 0x00a9 }, { 0x0ccd, 0x00b3 },
+		{ 0x1554, 0x5020 }, { 0x185b, 0x0620 }, { 0x185b, 0x0650 }, { 0x1f4d, 0xb803 },
+		{ 0x1f4d, 0xc803 },
+	};
+	size_t i;
+
+	for (i = 0; i < sizeof(ids) / sizeof(ids[0]); i++)
+		if (ids[i].vid == vid && ids[i].pid == pid)
+			return 1;
+	return 0;
+}
+
+/* The kind of radio these ids are, -1 for neither. */
+static int kind_of(long vid, long pid)
+{
+	if (vid == HACKRF_VID && hackrf_pid(pid))
+		return USB_HACKRF;
+	if (rtl_ids(vid, pid))
+		return USB_RTLSDR;
+	return -1;
+}
+
 /* The first line of <dir>/<name>, trailing blanks off. 0, or -1 if not there. */
 static int read_text(const char *dir, const char *name, char *out, size_t n)
 {
@@ -210,9 +329,11 @@ static int scan_sysfs(struct usb_scan *s)
 {
 	const char *base = getenv("PIRATE_SYSFS");
 	char devs[400];
+	struct usb_entry found[USB_KINDS];
 	struct dirent *e;
+	int have[USB_KINDS] = { 0, 0 };
 	DIR *d;
-	int w;
+	int w, k;
 
 	if (!base || !*base)
 		base = "/sys";
@@ -224,6 +345,7 @@ static int scan_sysfs(struct usb_scan *s)
 		return -1;
 	while ((e = readdir(d)) != NULL) {
 		char dir[700], text[64];
+		struct usb_entry *en;
 		long vid, pid;
 
 		if (e->d_name[0] == '.' || strchr(e->d_name, ':'))	/* ':' is an interface, not a device */
@@ -234,21 +356,31 @@ static int scan_sysfs(struct usb_scan *s)
 		if (read_text(dir, "idVendor", text, sizeof(text)) != 0)
 			continue;
 		vid = strtol(text, NULL, 16);
-		if (vid != HACKRF_VID || read_text(dir, "idProduct", text, sizeof(text)) != 0)
+		if (read_text(dir, "idProduct", text, sizeof(text)) != 0)
 			continue;
 		pid = strtol(text, NULL, 16);
-		if (pid == PORTAPACK_PID) {
+		if (vid == HACKRF_VID && pid == PORTAPACK_PID) {
 			s->portapack_mayhem = 1;
-		} else if (hackrf_pid(pid) && s->n < USB_MAX_LIST) {
-			struct usb_entry *en = &s->dev[s->n++];
-
-			if (read_text(dir, "product", en->label, sizeof(en->label)) != 0 || !en->label[0])
-				snprintf(en->label, sizeof(en->label), "HackRF");
-			if (read_text(dir, "serial", en->serial, sizeof(en->serial)) != 0)
-				en->serial[0] = '\0';
+			continue;
 		}
+		k = kind_of(vid, pid);
+		if (k < 0 || have[k])			/* at most one of each: the first found */
+			continue;
+		have[k] = 1;
+		en = &found[k];
+		memset(en, 0, sizeof(*en));
+		en->kind = k;
+		en->vendor = (int)vid;
+		en->product = (int)pid;
+		if (read_text(dir, "product", en->label, sizeof(en->label)) != 0 || !en->label[0])
+			snprintf(en->label, sizeof(en->label), "%s", kind_label(k));
+		if (read_text(dir, "serial", en->serial, sizeof(en->serial)) != 0)
+			en->serial[0] = '\0';
 	}
 	closedir(d);
+	for (k = 0; k < USB_KINDS; k++)			/* the HackRF first */
+		if (have[k] && s->n < USB_MAX_LIST)
+			s->dev[s->n++] = found[k];
 	return 0;
 }
 
@@ -259,12 +391,24 @@ int usbpt_scan(struct usb_scan *s)
 	memset(s, 0, sizeof(*s));
 	if (u.sim) {
 		const char *absent = getenv("PIRATE_WEBSDR_SIM_ABSENT");
+		struct usb_entry *en;
 
-		if (absent && strcmp(absent, "hackrf") == 0)
-			return 0;
-		s->n = 1;
-		snprintf(s->dev[0].label, sizeof(s->dev[0].label), "HackRF One");
-		snprintf(s->dev[0].serial, sizeof(s->dev[0].serial), "0000000000000000000000000000510a");
+		if (!absent || strcmp(absent, "hackrf") != 0) {
+			en = &s->dev[s->n++];
+			en->kind = USB_HACKRF;
+			en->vendor = HACKRF_VID;
+			en->product = 0x6089;
+			snprintf(en->label, sizeof(en->label), "HackRF One");
+			snprintf(en->serial, sizeof(en->serial), "0000000000000000000000000000510a");
+		}
+		if (!absent || strcmp(absent, "rtlsdr") != 0) {
+			en = &s->dev[s->n++];
+			en->kind = USB_RTLSDR;
+			en->vendor = 0x0bda;
+			en->product = 0x2838;
+			snprintf(en->label, sizeof(en->label), "RTL-SDR (sim)");
+			snprintf(en->serial, sizeof(en->serial), "00000510");
+		}
 		return 0;
 	}
 #ifdef WITH_USB
@@ -423,9 +567,46 @@ static int sim_ctrl(int in, int req, int val, int idx, unsigned char *buf, int l
 	return USB_CTRL_OK;
 }
 
+/* The tuner's registers as the dongle returns them to a read (the R82xx hands
+   its registers back bit-reversed): register 0 is 0x69 (the check value), the
+   PLL says it has locked, the filter calibration came out as 8. */
+static const unsigned char sim_tuner_regs[5] = { 0x96, 0x00, 0x02, 0x00, 0x10 };
+
+/* A control request to the simulated RTL-SDR (its whitelist has been through):
+   what the app's driver reads while it brings the dongle up is answered as an
+   R820T and an idle RTL2832U would, the rest is taken. */
+static int sim_rtl_ctrl(int in, int val, int idx, unsigned char *buf, int len, int *got)
+{
+	if (in) {
+		memset(buf, 0, (size_t)len);
+		if (idx == 0x0200) {			/* the system block: the pins are kept */
+			if (val == RTL_GPO)
+				buf[0] = u.gpo;
+			else if (val == RTL_GPOE)
+				buf[0] = u.gpoe;
+			else if (val == RTL_GPD)
+				buf[0] = u.gpd;
+		} else if (idx == 0x0600 && val == 0x34) {	/* the tuner: an R820T */
+			memcpy(buf, sim_tuner_regs, (size_t)len < sizeof(sim_tuner_regs) ? (size_t)len : sizeof(sim_tuner_regs));
+		}
+		*got = len;			/* (nothing at 0x74: zeros, which no probe takes for a tuner) */
+		return USB_CTRL_OK;
+	}
+	if (idx == 0x0210 && len == 1) {
+		if (val == RTL_GPO)
+			u.gpo = buf[0];
+		else if (val == RTL_GPOE)
+			u.gpoe = buf[0];
+		else if (val == RTL_GPD)
+			u.gpd = buf[0];
+	}
+	*got = len;
+	return USB_CTRL_OK;
+}
+
 static int sim_stream_start(char *err)
 {
-	u.sh = source_sim.open("hackrf", u.freq, sim_rate(), err);
+	u.sh = source_sim.open(usbpt_kind_name(u.kind), u.freq, sim_rate(), err);
 	if (!u.sh)
 		return -1;
 	sim_apply_gains();
@@ -464,6 +645,12 @@ static int sim_service(void)
 		u.failed = 1;
 		snprintf(u.err, sizeof(u.err), "the radio failed: %.100s", e);
 		return -1;
+	}
+	if (n > 0 && u.kind == USB_RTLSDR) {
+		int k;
+
+		for (k = u.fill; k < u.fill + 2 * n; k++)	/* signed to offset binary: 0x80 is zero */
+			u.chunk[k] ^= 0x80;
 	}
 	u.fill += 2 * n;
 	if (u.fill >= USB_CHUNK)
@@ -560,7 +747,7 @@ static void get_string(libusb_device_handle *h, uint8_t idx, char *out, size_t n
 	out[i] = '\0';
 }
 
-static int real_open(char *err)
+static int real_open(int kind, char *err)
 {
 	libusb_device **list = NULL;
 	libusb_device_handle *h = NULL;
@@ -581,7 +768,7 @@ static int real_open(char *err)
 
 		if (libusb_get_device_descriptor(list[i], &d) != 0)
 			continue;
-		if (d.idVendor != HACKRF_VID || !hackrf_pid(d.idProduct))
+		if (kind_of(d.idVendor, d.idProduct) != kind)
 			continue;
 		rc = libusb_open(list[i], &h);
 		if (rc == 0) {
@@ -594,17 +781,19 @@ static int real_open(char *err)
 	libusb_free_device_list(list, 1);
 	if (!found) {
 		if (rc != 0)
-			snprintf(err, USB_ERR_LEN, "cannot open the HackRF: %s", libusb_strerror(rc));
+			snprintf(err, USB_ERR_LEN, "cannot open the %s: %s", kind_label(kind), libusb_strerror(rc));
 		else
-			snprintf(err, USB_ERR_LEN, "no HackRF found on the USB bus");
+			snprintf(err, USB_ERR_LEN, "no %s found on the USB bus", kind_label(kind));
 		return -1;
 	}
 	if (libusb_get_configuration(h, &cfg) == 0 && cfg != 1)
 		libusb_set_configuration(h, 1);
+	if (kind == USB_RTLSDR)		/* a kernel driver bound to the dongle (dvb_usb_rtl28xxu) is detached for the session */
+		libusb_set_auto_detach_kernel_driver(h, 1);
 	rc = libusb_claim_interface(h, 0);
 	if (rc != 0) {
-		snprintf(err, USB_ERR_LEN, "cannot claim the HackRF: %s (a job such as ADS-B may have it)",
-			libusb_strerror(rc));
+		snprintf(err, USB_ERR_LEN, "cannot claim the %s: %s (a job such as %s may have it)",
+			kind_label(kind), libusb_strerror(rc), kind == USB_RTLSDR ? "rtl_tcp" : "ADS-B");
 		libusb_close(h);
 		return -1;
 	}
@@ -866,8 +1055,131 @@ static int real_next(const unsigned char **data, int *len, int *lost)
 
 /* ---------- the calls ---------- */
 
-int usbpt_open(struct usb_devinfo *info, char *err)
+/* One bit of one of the system block's GPIO registers, read and written back
+   (whatever the device says: this is a safety, so a failed read is skipped). */
+static void rtl_gpio_bit(int reg, int bit, int on)
 {
+	unsigned char b[1];
+	char e[USB_ERR_LEN];
+	int got;
+
+	if (usbpt_ctrl(1, 0, reg, RTL_SYSB << 8, b, 1, &got, e) == USB_CTRL_OK && got == 1) {
+		b[0] = (unsigned char)(on ? (b[0] | bit) : (b[0] & ~bit));
+		usbpt_ctrl(0, 0, reg, (RTL_SYSB << 8) | 0x10, b, 1, &got, e);
+	}
+}
+
+/* An RTL-SDR's bias tee off, as librtlsdr's rtlsdr_set_bias_tee(0) does it: GPIO 0
+   made an output, its bit cleared. The bit is cleared first, and again at the end,
+   so a pin that had a high bit latched is never driven high for an instant. */
+static void rtl_bias_off(void)
+{
+	const int bit = 1 << RTL_BIAS_PIN;
+	static const int steps[4][2] = {
+		{ RTL_GPO, 0 }, { RTL_GPD, 0 }, { RTL_GPOE, 1 }, { RTL_GPO, 0 },
+	};
+	int i;
+
+	for (i = 0; i < 4; i++) {
+		rtl_gpio_bit(steps[i][0], bit, steps[i][1]);
+		/* the simulated pin says so if it was ever driven high on the way */
+		if (u.sim && (u.gpoe & bit) && !(u.gpd & bit) && (u.gpo & bit))
+			fprintf(stderr, "rtlsdr (sim): the bias tee pin was driven high while being turned off\n");
+	}
+}
+
+/* The bulk stream, stopped and started again for the app's FIFO reset: its
+   transfers are cancelled (and waited for) before the first write of the pair
+   goes out, so none fails and no completed one from before the reset is left
+   to be sent after it. main.c still has the stream as running. */
+static void rtl_stream_pause(void)
+{
+	if (u.sim) {
+		sim_stream_stop();
+	} else {
+#ifdef WITH_USB
+		real_stream_stop();
+#endif
+	}
+	u.paused = 1;
+}
+
+static void rtl_stream_resume(void)
+{
+	char e[USB_ERR_LEN] = "";
+	int rc = 0;
+
+	u.paused = 0;
+	if (u.sim) {
+		rc = sim_stream_start(e);
+	} else {
+#ifdef WITH_USB
+		rc = real_stream_start(e);
+#endif
+	}
+	if (rc != 0) {
+		u.failed = 1;
+		snprintf(u.err, sizeof(u.err), "the radio's stream did not start again: %.100s", e);
+	}
+}
+
+/* An RTL-SDR's FIFO reset is two writes to USB_EPA_CTL, 0x1002 and then 0x0000
+   (the two bytes, big-endian). Before the first goes to the device: a bulk
+   stream that runs is stopped. */
+static int rtl_epa_write(int value, int idx, const unsigned char *buf, int len, int data)
+{
+	return idx == 0x0110 && value == 0x2148 && len == 2 && buf[0] == (unsigned char)(data >> 8) &&
+	       buf[1] == (unsigned char)(data & 0xff);
+}
+
+static int rtl_before_write(int value, int idx, const unsigned char *buf, int len)
+{
+	if (!rtl_epa_write(value, idx, buf, len, 0x1002))
+		return 0;
+	u.fifo_reset = 1;
+	if (!u.streaming || u.paused)
+		return 0;
+	rtl_stream_pause();
+	return 1;
+}
+
+/* What a client wrote that the bridge itself has to know of: an RTL-SDR's
+   resampler ratio (the stream's rate), and the end of its FIFO reset (the
+   endpoint's halt cleared, the bulk stream that was on started again). */
+static void rtl_note_write(int value, int idx, const unsigned char *buf, int len)
+{
+	if (idx == 0x0011 && len == 2 && ((value >> 8) == 0x9f || (value >> 8) == 0xa1)) {
+		unsigned long long rsamp;
+
+		if ((value >> 8) == 0x9f)
+			u.rs_hi = ((unsigned)buf[0] << 8) | buf[1];
+		else
+			u.rs_lo = ((unsigned)buf[0] << 8) | buf[1];
+		rsamp = ((unsigned long long)u.rs_hi << 16) | u.rs_lo;
+		if (rsamp != 0) {
+			char e[SRC_ERR_LEN];
+
+			u.rate = RTL_XTAL * 4194304.0 / (double)rsamp;
+			if (u.sim && u.sh)
+				source_sim.set_rate(u.sh, sim_rate(), e);	/* (a rate it cannot do stays as it was) */
+		}
+	} else if (u.fifo_reset && rtl_epa_write(value, idx, buf, len, 0x0000)) {
+		u.fifo_reset = 0;
+#ifdef WITH_USB
+		if (!u.sim && (!u.streaming || u.paused))	/* (not with transfers in flight) */
+			libusb_clear_halt(u.h, EP_IN);
+#endif
+		if (u.paused)
+			rtl_stream_resume();
+	}
+}
+
+int usbpt_open(int kind, struct usb_devinfo *info, char *err)
+{
+	if (u.open && u.kind != kind) {
+		snprintf(err, USB_ERR_LEN, "the %s is open: one radio at a time", kind_label(u.kind));
+		return -1;
+	}
 	if (u.open) {
 		/* kept open since the last release: claimed again */
 		if (!u.claimed) {
@@ -876,7 +1188,7 @@ int usbpt_open(struct usb_devinfo *info, char *err)
 				int rc = libusb_claim_interface(u.h, 0);
 
 				if (rc != 0) {
-					snprintf(err, USB_ERR_LEN, "cannot claim the HackRF again: %s",
+					snprintf(err, USB_ERR_LEN, "cannot claim the %s again: %s", kind_label(kind),
 						libusb_strerror(rc));
 					u.gone = 1;	/* it is not usable; let it go */
 					usbpt_close();
@@ -891,30 +1203,47 @@ int usbpt_open(struct usb_devinfo *info, char *err)
 	}
 	u.gone = u.failed = 0;
 	u.err[0] = '\0';
+	u.kind = kind;
+	u.fifo_reset = u.paused = 0;
+	u.rs_hi = RTL_DEFAULT_RSAMP >> 16;
+	u.rs_lo = RTL_DEFAULT_RSAMP & 0xffff;
+	u.gpo = u.gpoe = u.gpd = 0;
 	if (u.sim) {
 		const char *absent = getenv("PIRATE_WEBSDR_SIM_ABSENT");
 
-		if (absent && strcmp(absent, "hackrf") == 0) {
-			snprintf(err, USB_ERR_LEN, "no hackrf found (simulated)");
+		if (absent && strcmp(absent, usbpt_kind_name(kind)) == 0) {
+			snprintf(err, USB_ERR_LEN, "no %s found (simulated)", usbpt_kind_name(kind));
 			return -1;
 		}
 		memset(&u.info, 0, sizeof(u.info));
-		u.info.vendor = HACKRF_VID;
-		u.info.product = 0x6089;
-		snprintf(u.info.product_name, sizeof(u.info.product_name), "HackRF One");
-		snprintf(u.info.manufacturer, sizeof(u.info.manufacturer), "Great Scott Gadgets");
-		snprintf(u.info.serial, sizeof(u.info.serial), "0000000000000000000000000000510a");
-		snprintf(u.info.version, sizeof(u.info.version), "1.0.4");
+		if (kind == USB_RTLSDR) {
+			u.info.vendor = 0x0bda;
+			u.info.product = 0x2838;
+			snprintf(u.info.product_name, sizeof(u.info.product_name), "RTL-SDR (sim)");
+			snprintf(u.info.manufacturer, sizeof(u.info.manufacturer), "Realtek");
+			snprintf(u.info.serial, sizeof(u.info.serial), "00000510");
+			snprintf(u.info.version, sizeof(u.info.version), "1.0.0");
+			u.freq = 100e6;
+			u.rate = RTL_XTAL * 4194304.0 / (double)RTL_DEFAULT_RSAMP;
+		} else {
+			u.info.vendor = HACKRF_VID;
+			u.info.product = 0x6089;
+			snprintf(u.info.product_name, sizeof(u.info.product_name), "HackRF One");
+			snprintf(u.info.manufacturer, sizeof(u.info.manufacturer), "Great Scott Gadgets");
+			snprintf(u.info.serial, sizeof(u.info.serial), "0000000000000000000000000000510a");
+			snprintf(u.info.version, sizeof(u.info.version), "1.0.4");
+			u.freq = 100e6;
+			u.rate = 2e6;
+		}
 		snprintf(u.info.usbver, sizeof(u.info.usbver), "2.0");
-		u.freq = 100e6;
-		u.rate = 2e6;
 		u.lna = 24;
 		u.vga = 20;
 		u.amp = u.ant = u.mode = 0;
 	} else {
 #ifdef WITH_USB
-		if (real_open(err) != 0)
+		if (real_open(kind, err) != 0)
 			return -1;
+		u.rate = kind == USB_RTLSDR ? RTL_XTAL * 4194304.0 / (double)RTL_DEFAULT_RSAMP : 2e6;
 #else
 		snprintf(err, USB_ERR_LEN, "this build has no libusb (USB=0): only --sim has a HackRF to give");
 		return -1;
@@ -922,7 +1251,10 @@ int usbpt_open(struct usb_devinfo *info, char *err)
 	}
 	u.open = u.claimed = 1;
 	*info = u.info;
-	if (!u.sim) {
+	if (kind == USB_RTLSDR) {
+		/* ... and an RTL-SDR may have been left with its bias tee on: off */
+		rtl_bias_off();
+	} else if (!u.sim) {
 		/* Freshly opened, so what it was doing before is not known (a crash, a kill or
 		   a wedge may have left it receiving, or with DC on the antenna port): off,
 		   before anybody is handed it. */
@@ -939,19 +1271,33 @@ int usbpt_open(struct usb_devinfo *info, char *err)
 int usbpt_ctrl(int in, int request, int value, int idx, unsigned char *buf, int len,
 	       int *got, char *err)
 {
+	int rc, paused_here = 0;
+
 	*got = 0;
 	if (!u.open || !u.claimed) {
 		snprintf(err, USB_ERR_LEN, "no device is open");
 		return USB_CTRL_ERROR;
 	}
-	if (u.sim)
-		return sim_ctrl(in, request, value, idx, buf, len, got);
+	if (!in && u.kind == USB_RTLSDR)
+		paused_here = rtl_before_write(value, idx, buf, len);
+	if (u.sim) {
+		rc = u.kind == USB_RTLSDR ? sim_rtl_ctrl(in, value, idx, buf, len, got)
+					  : sim_ctrl(in, request, value, idx, buf, len, got);
+	} else {
 #ifdef WITH_USB
-	return real_ctrl(in, request, value, idx, buf, len, got, err);
+		rc = real_ctrl(in, request, value, idx, buf, len, got, err);
 #else
-	snprintf(err, USB_ERR_LEN, "no device is open");
-	return USB_CTRL_ERROR;
+		snprintf(err, USB_ERR_LEN, "no device is open");
+		return USB_CTRL_ERROR;
 #endif
+	}
+	if (!in && u.kind == USB_RTLSDR) {
+		if (rc == USB_CTRL_OK)
+			rtl_note_write(value, idx, buf, len);
+		else if (paused_here && u.paused && rc != USB_CTRL_GONE)
+			rtl_stream_resume();	/* the reset did not start: the stream goes on */
+	}
+	return rc;
 }
 
 int usbpt_stream_start(char *err)
@@ -984,6 +1330,7 @@ void usbpt_stream_stop(void)
 		return;
 	u.streaming = 0;
 	u.holding = 0;
+	u.paused = 0;
 	if (u.sim) {
 		sim_stream_stop();
 		return;
@@ -1003,9 +1350,13 @@ void usbpt_release(void)
 		return;
 	usbpt_stream_stop();
 	if (!u.gone) {
-		/* always, whatever the client did: receiving off, antenna power off */
-		usbpt_ctrl(0, 1, 0, 0, none, 0, &got, err);
-		usbpt_ctrl(0, 23, 0, 0, none, 0, &got, err);
+		if (u.kind == USB_RTLSDR) {
+			rtl_bias_off();		/* always, whatever the client did */
+		} else {
+			/* always, whatever the client did: receiving off, antenna power off */
+			usbpt_ctrl(0, 1, 0, 0, none, 0, &got, err);
+			usbpt_ctrl(0, 23, 0, 0, none, 0, &got, err);
+		}
 #ifdef WITH_USB
 		if (!u.sim && u.h)
 			libusb_release_interface(u.h, 0);
