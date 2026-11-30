@@ -2,8 +2,9 @@
    copy the router serves (pirate-mayhem puts it in). It replaces
    navigator.usb with an object that passes the app's USB requests, over a
    WebSocket, to pirate-websdr on the router, which makes them on the HackRF
-   plugged into the router and sends the samples back. The app's own HackRF
-   driver runs unchanged. The only radio the app can see is the router's.
+   or the RTL-SDR plugged into the router and sends the samples back. The
+   app's own drivers (hackrf.ts, rtlsdr.ts) run unchanged. The only radios the
+   app can see are the router's.
    Receive only: a request that would transmit, or write the radio's firmware,
    is refused by the bridge, and bulk OUT is refused here.
 
@@ -15,10 +16,13 @@
 (function () {
 	"use strict";
 
-	const VENDOR_ID = 0x1d50;
-	// HackRF One / One r9 / Pro; Jawbreaker; rad1o. (The list says only "a HackRF",
-	// so it is a One until the bridge says what it opened.)
-	const DEFAULT_PRODUCT_ID = 0x6089;
+	// What a radio is until its list entry (vendorId, productId) or the bridge's
+	// usb_open says: a HackRF One, an RTL2838 (what almost every dongle reports)
+	const DEFAULTS = {
+		hackrf: { vendorId: 0x1d50, productId: 0x6089, name: "HackRF" },
+		rtlsdr: { vendorId: 0x0bda, productId: 0x2838, name: "RTL-SDR" }
+	};
+	const FIFO_RESET = { index: 0x0110, value: 0x2148 };   // the RTL-SDR's USB_EPA_CTL, written 0x1002 then 0x0000
 	const RECONNECT_MS = 3000;       // after the socket drops
 	const LIST_WAIT_MS = 3000;       // getDevices() waits this long for the first list
 	const OPEN_WAIT_MS = 12000;      // the bridge may take up to 10 s to answer usb_open
@@ -77,10 +81,11 @@
 		let reconnectTimer = null;
 		let listKnown = false;         // a list has come on this socket
 		let everListed = false;        // a list has ever come
-		let listed = null;             // the device the latest list has, or null
-		let told = null;               // the device the app was last told is there
-		let held = null;               // a device the app was told had gone while the list still had it (usb_gone)
-		let heldLost = false;          // ... and a list has since lost it: its next appearance is news
+		let listed = [];               // the devices the latest list has (a HackRF first, then an RTL-SDR)
+		let mayhemRadio = null;        // the radio Mayhem Mobile is set to ("hackrf", "rtlsdr"), or null: either
+		const told = new Set();        // the devices the app was last told are there
+		const held = new Set();        // devices the app was told had gone while the list still had them (usb_gone)
+		const heldLost = new Set();    // ... and a list has since lost: their next appearance is news
 		let unreachable = false;       // the socket could not be opened at all (not accepted certificate, closed port)
 		let switchWaiter = null;       // { resolve, timer }: a usb_switch asked, not yet answered
 		let portapack = false;         // the latest list says a PortaPack in Mayhem mode is plugged in
@@ -92,6 +97,7 @@
 		let queue = [];                // Uint8Array pieces of frames waiting for reads
 		let queued = 0;
 		let current = null;            // the device the bridge has open for us
+		let bulkOn = false;            // an RTL-SDR's bulk stream has been asked for
 		const listeners = { connect: new Set(), disconnect: new Set() };
 		const handlers = { connect: null, disconnect: null };
 		const devices = new Map();     // serial -> the one device object for it
@@ -168,17 +174,15 @@
 		// The socket went: nothing is open any more, and the list is not known
 		function onDrop() {
 			listKnown = false;
-			listed = null;
-			held = null;
-			heldLost = false;
+			listed = [];
+			held.clear();
+			heldLost.clear();
 			if (switchWaiter) answerSwitch(null);
 			if (openWaiter) failOpen(dom("the router's radio bridge went away", "NetworkError"));
 			if (current) deviceGone(current);
-			if (told) {
-				const d = told;
-				told = null;
-				fire("disconnect", d);
-			}
+			const was = Array.from(told);
+			told.clear();
+			was.forEach(function (d) { fire("disconnect", d); });
 			wakeListWaiters();
 		}
 
@@ -200,17 +204,20 @@
 		}
 
 		function onList(m) {
-			const first = !listKnown;
 			listKnown = true;
 			portapack = !!m.portapack_mayhem;
-			const entry = (Array.isArray(m.devices) ? m.devices : []).filter(function (d) { return d && d.radio === "hackrf"; })[0] || null;
-			listed = entry ? deviceFor(entry) : null;
+			mayhemRadio = m.mayhem_radio === "hackrf" || m.mayhem_radio === "rtlsdr" ? m.mayhem_radio : null;
+			// At most one of each radio (the bridge sends at most one), a HackRF first
+			const entries = Array.isArray(m.devices) ? m.devices : [];
+			listed = ["hackrf", "rtlsdr"].map(function (kind) {
+				return entries.filter(function (d) { return d && d.radio === kind; })[0] || null;
+			}).filter(Boolean).map(deviceFor);
 			wakeListWaiters();
 			// What was there when the page began is not news; a radio the app was told
 			// had gone, and is back, is
 			if (!everListed) {
 				everListed = true;
-				told = listed;
+				listed.forEach(function (d) { told.add(d); });
 				return;
 			}
 			// A radio that was announced gone while the list still had it (the bridge handed it
@@ -218,30 +225,21 @@
 			// lost it and a later one shows it again: a list that merely goes on showing it says
 			// nothing is different, and a connect now would make the app grab it back from the
 			// job it was handed to
-			if (held) {
-				if (listed === held) {
-					if (!heldLost) return;
-					held = null;
-					heldLost = false;
-				} else if (!listed) {
-					heldLost = true;
-					return;
-				} else {
-					held = null;
-					heldLost = false;
-				}
-			}
-			if (first && !listed && !told) return;
-			if (told && told !== listed) {
-				const gone = told;
-				told = null;
-				deviceGone(gone);
-				fire("disconnect", gone);
-			}
-			if (listed && !told) {
-				told = listed;
-				fire("connect", listed);
-			}
+			Array.from(held).forEach(function (d) {
+				if (listed.indexOf(d) < 0) heldLost.add(d);
+				else if (heldLost.has(d)) { held.delete(d); heldLost.delete(d); }
+			});
+			Array.from(told).forEach(function (d) {
+				if (listed.indexOf(d) >= 0) return;
+				told.delete(d);
+				deviceGone(d, true);
+				fire("disconnect", d);
+			});
+			listed.forEach(function (d) {
+				if (told.has(d) || held.has(d)) return;
+				told.add(d);
+				fire("connect", d);
+			});
 		}
 
 		function onOpened(m) {
@@ -276,7 +274,8 @@
 			if (i < 0) return;
 			const w = ctrlWaiters.splice(i, 1)[0];
 			// Frames before the reply to "transceiver off" are from before it: stale
-			if (w.stopsStream && m.status === "ok") dropQueue();
+			// (An RTL-SDR's: the same for its FIFO reset, which the app writes when it changes the sample rate)
+			if ((w.stopsStream || w.resetsFifo) && m.status === "ok") dropQueue();
 			if (m.status === "ok") {
 				if (w.dir === "in") {
 					const bytes = fromHex(String(m.data || ""));
@@ -297,10 +296,10 @@
 			const d = current;
 			if (globalThis.console) globalThis.console.warn("the router's radio went: " + (m.reason || ""));
 			deviceGone(d);
-			if (told === d) {
-				told = null;
-				held = d;
-				heldLost = false;
+			if (told.has(d)) {
+				told.delete(d);
+				held.add(d);
+				heldLost.delete(d);
 				fire("disconnect", d);
 			}
 		}
@@ -363,10 +362,15 @@
 			w.reject(err);
 		}
 
-		// A device that is no longer ours to use: everything waiting on it fails, as with a cable pulled
-		function deviceGone(d) {
+		// A device that is no longer ours to use: everything waiting on it fails, as with a cable pulled.
+		// release: the list lost an open device, and the bridge is told it is let go of (it may
+		// not have noticed: a setting changed under the page), so it is not left held for nobody
+		function deviceGone(d, release) {
+			if (release && d.opened) send({ cmd: "usb_close" });
 			d.opened = false;
-			if (current === d) current = null;
+			if (current !== d) return;
+			current = null;
+			bulkOn = false;
 			const err = function () { return dom("the router's radio went away", "NetworkError"); };
 			const rs = reads;
 			reads = [];
@@ -415,14 +419,19 @@
 		}
 
 		function deviceFor(entry) {
-			const key = entry.serial || "";
+			const kind = entry.radio === "rtlsdr" ? "rtlsdr" : "hackrf";
+			const key = kind + ":" + (entry.serial || "");
 			let d = devices.get(key);
 			if (!d) {
-				d = new RouterUSBDevice();
+				d = new RouterUSBDevice(kind);
 				devices.set(key, d);
 			}
 			d.serialNumber = entry.serial || null;
-			if (!d.opened) d.productName = entry.label || "HackRF";
+			if (!d.opened) {
+				d.productName = entry.label || DEFAULTS[kind].name;
+				if (typeof entry.vendorId === "number") d.vendorId = entry.vendorId;
+				if (typeof entry.productId === "number") d.productId = entry.productId;
+			}
 			return d;
 		}
 
@@ -439,15 +448,17 @@
 
 		/* ---------- the USBDevice ---------- */
 
-		const ALTERNATE = {
-			alternateSetting: 0, interfaceClass: 0xff, interfaceSubclass: 0xff, interfaceProtocol: 0, interfaceName: null,
-			endpoints: [
-				{ endpointNumber: 1, direction: "in", type: "bulk", packetSize: 512 },
-				{ endpointNumber: 2, direction: "out", type: "bulk", packetSize: 512 }
-			]
-		};
-		const INTERFACE = { interfaceNumber: 0, alternate: ALTERNATE, alternates: [ALTERNATE], claimed: false };
-		const CONFIGURATION = { configurationValue: 1, configurationName: null, interfaces: [INTERFACE] };
+		// One configuration (value 1), one interface (0), bulk IN 1; a HackRF has bulk OUT 2 as well
+		function configurationFor(kind) {
+			const endpoints = [{ endpointNumber: 1, direction: "in", type: "bulk", packetSize: 512 }];
+			if (kind === "hackrf") endpoints.push({ endpointNumber: 2, direction: "out", type: "bulk", packetSize: 512 });
+			const alternate = {
+				alternateSetting: 0, interfaceClass: 0xff, interfaceSubclass: 0xff, interfaceProtocol: 0, interfaceName: null,
+				endpoints: endpoints
+			};
+			const iface = { interfaceNumber: 0, alternate: alternate, alternates: [alternate], claimed: false };
+			return { configurationValue: 1, configurationName: null, interfaces: [iface] };
+		}
 
 		function needOpen(d) {
 			if (!d.opened) return dom("The device must be opened first", "InvalidStateError");
@@ -479,7 +490,9 @@
 				// does not wedge the app's driver for ever
 				const w = {
 					id: msg.id, dir: dir, timer: null, length: dir === "out" ? data.length : 0,
-					stopsStream: dir === "out" && msg.request === 1 && msg.value === 0,
+					stopsStream: d.routerRadio === "hackrf" && dir === "out" && msg.request === 1 && msg.value === 0,
+					resetsFifo: d.routerRadio === "rtlsdr" && dir === "out" && msg.index === FIFO_RESET.index && msg.value === FIFO_RESET.value &&
+						data.length === 2 && data[0] === 0x10 && data[1] === 0x02,
 					resolve: function (v) { clearTimeout(w.timer); resolve(v); },
 					reject: function (e) { clearTimeout(w.timer); reject(e); }
 				};
@@ -496,29 +509,31 @@
 		}
 
 		class RouterUSBDevice {
-			constructor() {
+			constructor(kind) {
+				this.routerRadio = kind;
 				this.usbVersionMajor = 2;
 				this.usbVersionMinor = 0;
 				this.usbVersionSubminor = 0;
 				this.deviceClass = 0xff;
 				this.deviceSubclass = 0xff;
 				this.deviceProtocol = 0xff;
-				this.vendorId = VENDOR_ID;
-				this.productId = DEFAULT_PRODUCT_ID;
+				this.vendorId = DEFAULTS[kind].vendorId;
+				this.productId = DEFAULTS[kind].productId;
 				this.deviceVersionMajor = 0;
 				this.deviceVersionMinor = 0;
 				this.deviceVersionSubminor = 0;
 				this.manufacturerName = null;
-				this.productName = "HackRF";
+				this.productName = DEFAULTS[kind].name;
 				this.serialNumber = null;
 				this.configuration = null;
-				this.configurations = [CONFIGURATION];
+				this.configurations = [configurationFor(kind)];
 				this.opened = false;
 			}
 
 			async open() {
 				if (this.opened) return;
 				if (openWaiter) throw dom("The device is being opened", "InvalidStateError");
+				if (current && current !== this && current.opened) throw dom("The router's other radio is open: close it first", "InvalidStateError");
 				ensure();
 				if (!isOpen()) throw dom("the router's radio bridge is not connected", "NetworkError");
 				current = this;
@@ -530,7 +545,7 @@
 						}, openWaitMs)
 					};
 				});
-				if (!send({ cmd: "usb_open", radio: "hackrf" })) failOpen(dom("the router's radio bridge is not connected", "NetworkError"));
+				if (!send({ cmd: "usb_open", radio: this.routerRadio })) failOpen(dom("the router's radio bridge is not connected", "NetworkError"));
 				try {
 					await answered;
 				} catch (e) {
@@ -542,7 +557,7 @@
 			async close() {
 				if (!this.opened) return;
 				this.opened = false;
-				INTERFACE.claimed = false;
+				this.configurations[0].interfaces[0].claimed = false;
 				deviceGone(this);
 				send({ cmd: "usb_close" });
 			}
@@ -553,21 +568,21 @@
 				const bad = needOpen(this);
 				if (bad) throw bad;
 				if (value !== 1) throw dom("The configuration does not exist", "NotFoundError");
-				this.configuration = CONFIGURATION;
+				this.configuration = this.configurations[0];
 			}
 
 			async claimInterface(number) {
 				const bad = needOpen(this);
 				if (bad) throw bad;
 				if (number !== 0) throw dom("The interface number does not exist", "NotFoundError");
-				INTERFACE.claimed = true;
+				this.configurations[0].interfaces[0].claimed = true;
 			}
 
 			async releaseInterface(number) {
 				const bad = needOpen(this);
 				if (bad) throw bad;
 				if (number !== 0) throw dom("The interface number does not exist", "NotFoundError");
-				INTERFACE.claimed = false;
+				this.configurations[0].interfaces[0].claimed = false;
 			}
 
 			async selectAlternateInterface(number, alternate) {
@@ -598,6 +613,8 @@
 				if (bad) return Promise.reject(bad);
 				if (endpointNumber !== 1) return Promise.reject(dom("The endpoint number does not exist", "NotFoundError"));
 				if (!(length > 0)) return Promise.resolve({ status: "ok", data: new DataView(new ArrayBuffer(0)) });
+				// An RTL-SDR has no start request of its own: the stream is asked for with the first read
+				if (this.routerRadio === "rtlsdr" && !bulkOn && current === this) bulkOn = send({ cmd: "bulk", on: true });
 				return new Promise(function (resolve, reject) {
 					reads.push({ length: length, resolve: resolve, reject: reject });
 					pump();
@@ -644,27 +661,36 @@
 		class RouterUSB {
 			async getDevices() {
 				await listReady();
-				if (!listed && unreachable && globalThis.console)
+				if (!listed.length && unreachable && globalThis.console)
 					globalThis.console.warn("mayhem-usb.js: " + unreachableText());
-				return listed ? [listed] : [];
+				return listed.slice();
 			}
 
 			async requestDevice(options) {
 				await listReady();
-				if (!listed) {
+				const filters = options && Array.isArray(options.filters) ? options.filters : [];
+				const pick = function () {
+					return listed.filter(function (d) { return !filters.length || filters.some(function (f) { return matches(d, f); }); })[0];
+				};
+				let found = pick();
+				if (found) return found;
+				if (!listed.length) {
 					if (unreachable) {
 						if (globalThis.console) globalThis.console.warn("mayhem-usb.js: " + unreachableText());
 						throw dom(unreachableText(), "NetworkError");
 					}
-					const state = await askSwitch();
-					if (!listed && (state === "switching" || state === "wait"))
-						throw dom("the router's PortaPack is switching to HackRF mode, it connects by itself in a few seconds", "NotFoundError");
-					if (!listed) throw dom("there is no HackRF plugged into the router", "NotFoundError");
+					// Only a HackRF is ever a PortaPack switched out of Mayhem mode
+					if (mayhemRadio !== "rtlsdr") {
+						const state = await askSwitch();
+						found = pick();
+						if (found) return found;
+						if (state === "switching" || state === "wait")
+							throw dom("the router's PortaPack is switching to HackRF mode, it connects by itself in a few seconds", "NotFoundError");
+					}
+					throw dom("there is no " + (mayhemRadio === "rtlsdr" ? "RTL-SDR" : mayhemRadio === "hackrf" ? "HackRF" : "HackRF or RTL-SDR") + " plugged into the router", "NotFoundError");
 				}
-				const filters = options && Array.isArray(options.filters) ? options.filters : [];
-				if (filters.length && !filters.some(function (f) { return matches(listed, f); }))
-					throw dom("the radio on the router is a HackRF, and none of the filters match it", "NotFoundError");
-				return listed;
+				throw dom("the radio on the router is " + listed.map(function (d) { return d.routerRadio === "rtlsdr" ? "an RTL-SDR" : "a HackRF"; }).join(" and ") +
+					", and none of the filters match it", "NotFoundError");
 			}
 
 			addEventListener(type, listener) {

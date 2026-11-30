@@ -53,7 +53,13 @@
 #                                   card is put in or taken out, when the card's
 #                                   sharing changes (pirate-usb), and by every update
 #   pirate-mayhem status            JSON: the card, the copy, a running update, the
-#                                   last check, and where the copy is served
+#                                   last check, where the copy is served, and the
+#                                   radio it is set to ("radio": null: either)
+#   pirate-mayhem set_radio RADIO   set which radio the copy uses: hackrf or
+#                                   rtlsdr; empty: whichever is plugged in. It is
+#                                   /etc/pirate-mayhem/radio, which the bridge
+#                                   (pirate-websdr --usb-radio-file) reads again
+#                                   with every scan of the USB and every open
 
 . /usr/share/libubox/jshn.sh
 
@@ -69,7 +75,9 @@ RUN=${PIRATE_MAYHEM_RUN:-/var/run/pirate-mayhem}
 PROC=${PIRATE_PROC:-/proc}
 FETCH=${PIRATE_MAYHEM_FETCH:-uclient-fetch}
 SELF=${PIRATE_MAYHEM_SELF:-$0}
-MANIFEST=${PIRATE_MAYHEM_MANIFEST:-/etc/pirate-mayhem/manifest}
+ETC=${PIRATE_MAYHEM_ETC:-/etc/pirate-mayhem}
+MANIFEST=${PIRATE_MAYHEM_MANIFEST:-$ETC/manifest}
+RADIO=$ETC/radio
 WWW=${PIRATE_MAYHEM_WWW:-$RUN/www}
 USB=${PIRATE_USB:-/usr/sbin/pirate-usb}
 STANDIN=${PIRATE_MAYHEM_STANDIN:-/usr/share/pirate-mayhem/mayhem-usb.js}
@@ -646,6 +654,42 @@ cmd_verify() {
 	esac
 }
 
+# The radio the copy is set to: hackrf or rtlsdr, or empty (either)
+radio_now() {
+	local r=""
+	[ -r "$RADIO" ] && read -r r < "$RADIO"
+	case "$r" in hackrf | rtlsdr) echo "$r" ;; esac
+}
+
+# cmd_set_radio RADIO: hackrf, rtlsdr, or empty (the file goes: either). The file
+# is replaced whole, so the bridge never reads half of it
+cmd_set_radio() {
+	local tmp="$RADIO.tmp.$$"
+
+	json_init
+	case "$1" in
+	hackrf | rtlsdr)
+		if ! mkdir -p "$ETC" || ! echo "$1" > "$tmp" || ! mv "$tmp" "$RADIO"; then
+			rm -f "$tmp"
+			json_add_string error "could not write $RADIO"
+			json_dump
+			exit 1
+		fi
+		json_add_string radio "$1"
+		;;
+	"")
+		rm -f "$RADIO"
+		json_add_string radio ""
+		;;
+	*)
+		json_add_string error "radio must be hackrf, rtlsdr or empty"
+		json_dump
+		exit 2
+		;;
+	esac
+	json_dump
+}
+
 cmd_status() {
 	local mounted=0 at result msg v n m
 
@@ -706,6 +750,8 @@ cmd_status() {
 	json_add_int port "$PORT"
 	json_add_string path "$WEBPATH"
 	json_close_object
+	v=$(radio_now)
+	if [ -n "$v" ]; then json_add_string radio "$v"; else json_add_null radio; fi
 	json_dump
 }
 
@@ -715,8 +761,15 @@ check) cmd_check ;;
 start) cmd_start "$2" ;;
 verify) cmd_verify ;;
 status) cmd_status ;;
+set_radio)
+	if [ $# -lt 2 ]; then
+		echo "usage: pirate-mayhem set_radio hackrf|rtlsdr|\"\" (empty: either radio)" >&2
+		exit 2
+	fi
+	cmd_set_radio "$2"
+	;;
 *)
-	echo "usage: pirate-mayhem update [--force] | check | start [--force] | verify | status" >&2
+	echo "usage: pirate-mayhem update [--force] | check | start [--force] | verify | status | set_radio hackrf|rtlsdr|\"\"" >&2
 	exit 2
 	;;
 esac

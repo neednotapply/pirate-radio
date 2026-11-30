@@ -3080,7 +3080,7 @@ echo "// the stand-in for WebUSB, version 1" > "$MM/standin.js"
 mmenv() {
 	env PATH="$MM/bin:$PATH" PIRATE_PROC="$MM/proc" PIRATE_MAYHEM_MOUNT="$MM/mnt" \
 		PIRATE_MAYHEM_RUN="$MM/run" PIRATE_MAYHEM_URL=https://example.test/mayhem-mobile/ \
-		PIRATE_MAYHEM_MIN_FREE_MB="${MM_MIN_FREE:-1}" PIRATE_MAYHEM_MAX_BYTES="${MM_MAX:-}" PIRATE_MAYHEM_MANIFEST="$MM/flash/manifest" PIRATE_USB="$MM/bin/usb-stub" PIRATE_MAYHEM_STANDIN="$MM/standin.js" MM_BASE=https://example.test/mayhem-mobile/ MM_CTL="$MM/ctl" MM_WEB="$MM/web" MM_NEW="$MM/mnt/mayhem-mobile/new" "$@"
+		PIRATE_MAYHEM_MIN_FREE_MB="${MM_MIN_FREE:-1}" PIRATE_MAYHEM_MAX_BYTES="${MM_MAX:-}" PIRATE_MAYHEM_MANIFEST="$MM/flash/manifest" PIRATE_MAYHEM_ETC="$MM/flash" PIRATE_USB="$MM/bin/usb-stub" PIRATE_MAYHEM_STANDIN="$MM/standin.js" MM_BASE=https://example.test/mayhem-mobile/ MM_CTL="$MM/ctl" MM_WEB="$MM/web" MM_NEW="$MM/mnt/mayhem-mobile/new" "$@"
 }
 # mm: the tool, with the card in (mmn: with no card)
 mm() { cp "$MM/proc/mounts.card" "$MM/proc/mounts"; mmenv pirate-mayhem "$@"; }
@@ -3187,6 +3187,49 @@ check "mayhem: status: a card not shared without a password is not reported" [ "
 echo 1 > "$MM/ctl/card-open"
 check "mayhem: status: a card shared with no share password is reported" [ "$(mm status | jsonfilter -e '@.card_shared_open')" = true ]
 rm -f "$MM/ctl/card-open"
+
+# Which radio the copy is set to (/etc/pirate-mayhem/radio, read by pirate-websdr)
+rm -f "$MM/flash/radio"
+mm status > "$MM/status.json"
+check "mayhem: radio: none set: status says null (either)" sh -c "tr -d ' \t\n' < '$MM/status.json' | grep -q '\"radio\":null'"
+check "mayhem: radio: set_radio hackrf succeeds" mm set_radio hackrf
+check "mayhem: radio: the file is hackrf and a newline" [ "$(cat "$MM/flash/radio")" = hackrf -a "$(wc -l < "$MM/flash/radio")" = 1 ]
+check "mayhem: radio: status says hackrf" [ "$(mm status | jsonfilter -e '@.radio')" = hackrf ]
+mm set_radio rtlsdr > "$MM/radio.out"
+check "mayhem: radio: rtlsdr replaces hackrf, and the answer says so" [ "$(cat "$MM/flash/radio")" = rtlsdr -a "$(jsonfilter -i "$MM/radio.out" -e '@.radio')" = rtlsdr ]
+check "mayhem: radio: status says rtlsdr" [ "$(mm status | jsonfilter -e '@.radio')" = rtlsdr ]
+check "mayhem: radio: written whole, no temporary file left" [ -z "$(find "$MM/flash" -name 'radio.tmp*')" ]
+for bad in sdrplay HACKRF "hackrf " "hackrf
+rtlsdr" "../x" airspy; do
+	mm set_radio "$bad" > "$MM/radio.out"
+	rc=$?
+	check "mayhem: radio: $(printf '%s' "$bad" | tr '\n' ' '): refused, exit 2, an error, and the setting as it was" [ "$rc" = 2 -a -n "$(jsonfilter -i "$MM/radio.out" -e '@.error')" -a "$(cat "$MM/flash/radio")" = rtlsdr ]
+done
+echo evil > "$MM/flash/radio"
+check "mayhem: radio: a file with something else in it is no radio (status null)" [ -z "$(mm status | jsonfilter -e '@.radio')" ]
+mm set_radio "" > "$MM/radio.out"
+check "mayhem: radio: empty removes the file (either radio)" [ ! -e "$MM/flash/radio" -a "$(jsonfilter -i "$MM/radio.out" -e '@.radio' | wc -c)" -le 1 ]
+check "mayhem: radio: empty with no file is fine" mm set_radio ""
+mmenv env PIRATE_MAYHEM_ETC="$MM/etc-new/pirate-mayhem" pirate-mayhem set_radio hackrf
+check "mayhem: radio: the directory is made if there is none" [ "$(cat "$MM/etc-new/pirate-mayhem/radio" 2> /dev/null)" = hackrf ]
+printf '%s\n' hackrf > "$MM/flash/radio"
+mm set_radio > /dev/null 2>&1
+rc=$?
+check "mayhem: radio: set_radio with no argument is refused (usage), not read as empty" [ "$rc" = 2 -a "$(cat "$MM/flash/radio")" = hackrf ]
+# The rpcd method over it
+RM=/usr/libexec/rpcd/pirate.mayhem
+echo '{"radio":"rtlsdr"}' | mmenv sh "$RM" call set_radio > "$MM/radio.out"
+check "mayhem: rpcd: set_radio rtlsdr: set, and answered" [ "$(cat "$MM/flash/radio")" = rtlsdr -a "$(jsonfilter -i "$MM/radio.out" -e '@.radio')" = rtlsdr ]
+echo '{"radio":"hackrf"}' | mmenv sh "$RM" call set_radio > /dev/null
+check "mayhem: rpcd: set_radio hackrf" [ "$(cat "$MM/flash/radio")" = hackrf ]
+echo '{"radio":"airspy"}' | mmenv sh "$RM" call set_radio > "$MM/radio.out"
+check "mayhem: rpcd: an invalid radio: an error, the setting as it was" [ -n "$(jsonfilter -i "$MM/radio.out" -e '@.error')" -a "$(cat "$MM/flash/radio")" = hackrf ]
+echo '{"radio":"hackrf; touch '"$MM"'/injected"}' | mmenv sh "$RM" call set_radio > /dev/null
+check "mayhem: rpcd: nothing is run from the value" [ ! -e "$MM/injected" -a "$(cat "$MM/flash/radio")" = hackrf ]
+echo '{}' | mmenv sh "$RM" call set_radio > "$MM/radio.out"
+check "mayhem: rpcd: no radio given: an error, not the same as empty" [ -n "$(jsonfilter -i "$MM/radio.out" -e '@.error')" -a "$(cat "$MM/flash/radio")" = hackrf ]
+echo '{"radio":""}' | mmenv sh "$RM" call set_radio > /dev/null
+check "mayhem: rpcd: empty: the setting goes (either radio)" [ ! -e "$MM/flash/radio" ]
 mmn verify
 check "mayhem: verify: with no card, the link is taken away" [ ! -e "$MM/run/www/mayhem-mobile" ]
 mm verify
@@ -3615,10 +3658,15 @@ for p in pirate.mayhem pirate.cert; do
 done
 sh /usr/libexec/rpcd/pirate.mayhem list > "$MM/list.json"
 check "mayhem: pirate.mayhem offers update as well" jsonfilter -i "$MM/list.json" -e '@.update' -q
+check "mayhem: pirate.mayhem offers set_radio, with a radio" [ "$(jsonfilter -i "$MM/list.json" -e '@.set_radio.radio')" = str ]
 check "mayhem: ACL is valid JSON" jsonfilter -i /usr/share/rpcd/acl.d/pirate-mayhem.json -e '@' -q
 check "mayhem: cert ACL is valid JSON" jsonfilter -i /usr/share/rpcd/acl.d/pirate-cert.json -e '@' -q
 check "mayhem: status is a reading" [ "$(jsonfilter -i /usr/share/rpcd/acl.d/pirate-mayhem.json -e '@["pirate-mayhem"].read.ubus["pirate.mayhem"][*]')" = status ]
-check "mayhem: update is a write" [ "$(jsonfilter -i /usr/share/rpcd/acl.d/pirate-mayhem.json -e '@["pirate-mayhem"].write.ubus["pirate.mayhem"][*]')" = update ]
+check "mayhem: update and set_radio are writes (signed in only), and nothing else is" [ "$(jsonfilter -i /usr/share/rpcd/acl.d/pirate-mayhem.json -e '@["pirate-mayhem"].write.ubus["pirate.mayhem"][*]' | sort | tr '\n' ' ')" = "set_radio update " ]
+check "mayhem: set_radio is not a reading" [ "$(jsonfilter -i /usr/share/rpcd/acl.d/pirate-mayhem.json -e '@["pirate-mayhem"].read.ubus["pirate.mayhem"][*]' | grep -c set_radio)" = 0 ]
+check "mayhem: set_radio is not among what a page may do without signing in (pirate-public.json)" [ "$(jsonfilter -i /usr/share/rpcd/acl.d/pirate-public.json -e '@.unauthenticated.read.ubus["pirate.mayhem"][*]' | grep -c set_radio)" = 0 ]
+check "mayhem: and not in the page's own list of those calls either" sh -c "! sed -n '/^[[:space:]]*var PUBLIC_CALLS = {/,/^[[:space:]]*};/p' /www/app.js | grep -q set_radio"
+check "mayhem: the page can set the radio, and the Receivers page lists Mayhem Mobile" sh -c "grep -q 'call(\"pirate.mayhem\", \"set_radio\"' /www/app.js && grep -q 'id: \"mayhem\", label: \"Mayhem Mobile\"' /www/app.js"
 check "mayhem: the page can ask for the update" grep -q 'call("pirate.mayhem", "update"' /www/app.js
 
 # First boot: the instance on 8443, the router's own pages on HTTP only, cron

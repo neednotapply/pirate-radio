@@ -199,11 +199,14 @@ page's session may. A freshly flashed router still asks for a password to
 be set first.
 
 *Receivers* lists each radio it detects and the features it can do in plain
-language — *Listen in the browser*, *Live SDR on my computer*, *Decode
-aircraft/sensors/ships*, *Spectrum sweep*, *Record raw IQ*, *rtl_tcp server*.
-Pick one and it switches the radio to it (one at a time per radio); a *Where
-to connect* panel shows the live addresses. A PortaPack in Mayhem mode is
+language — *Listen in the browser*, *Mayhem Mobile*, *Live SDR on my computer*,
+*Decode aircraft/sensors/ships*, *Spectrum sweep*, *Record raw IQ*, *rtl_tcp
+server*. Pick one and it switches the radio to it (one at a time per radio); a
+*Where to connect* panel shows the live addresses. A PortaPack in Mayhem mode is
 offered as a HackRF: choosing a feature switches it to HackRF mode first.
+*Mayhem Mobile*, for the HackRF and for the RTL-SDR, frees the radio as *Listen
+in the browser* does, sets Mayhem Mobile to that radio (below), and opens its
+page.
 
 *Listen* is a receiver in the page, for either radio: the band as a spectrum
 and a waterfall, and its sound — broadcast FM, narrow FM, AM, sideband and
@@ -392,13 +395,22 @@ app by someone else that brings PortaPack Mayhem's receivers to a browser over
 WebUSB, has a page of its own. The router keeps a copy of it on the microSD card
 (`mayhem-mobile/` at the card's root) and serves it over HTTPS on port 8443, so
 it works with no internet; *Open Mayhem Mobile* opens it in a new tab. The
-radio it drives is the one plugged into the router (a HackRF, or a PortaPack in
-HackRF mode), not one on the phone or computer that opens it: the copy carries a
-stand-in for WebUSB (`mayhem-usb.js`, loaded ahead of the app) that passes the
-app's USB requests over a WebSocket (port 8074, encrypted, with the router's
-certificate) to `pirate-websdr`, which makes them on the HackRF and sends the
-samples back. Receive only (transmitting, and writing the radio's firmware, are
-refused), one person at a time: while the Listen page or a decoder job has the
+radio it drives is one plugged into the router (a HackRF, a PortaPack in HackRF
+mode, or an RTL-SDR), not one on the phone or computer that opens it: the copy
+carries a stand-in for WebUSB (`mayhem-usb.js`, loaded ahead of the app) that
+passes the app's USB requests over a WebSocket (port 8074, encrypted, with the
+router's certificate) to `pirate-websdr`, which makes them on the radio and
+sends the samples back; the app's own HackRF and RTL-SDR drivers run unchanged.
+Which radio it gets is set on the Receivers page (*Mayhem Mobile*, under the
+radio you want, which asks for the password; the Mayhem Mobile page says which
+it is using, and to use the Receivers page to change it): the choice is `/etc/pirate-mayhem/radio` (`hackrf` or
+`rtlsdr`; no file means whichever is plugged in), kept across
+upgrades, read by `pirate-websdr` with every scan of the USB, so a change takes
+effect within 2 seconds and nothing restarts. With one radio chosen, the app is
+not shown the other. Receive only (an RTL-SDR cannot transmit; a HackRF's
+transmitting, and writing its firmware, are refused; only the RTL-SDR's
+registers and its tuner are let through, never the dongle's EEPROM),
+one person at a time: while the Listen page or a decoder job has the
 radio, Mayhem Mobile can't have it (CONNECT again once it is free). A PortaPack
 in Mayhem mode is switched to HackRF mode when CONNECT is tapped, never just by
 opening the page. Made for Chrome; other browsers are untested. `pirate-mayhem` puts the stand-in in every copy it saves, and a newer

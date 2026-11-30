@@ -526,7 +526,7 @@
 	var DEMO_DP = { enabled: true, service: "ppp", dial_tone: true, dcnow: true, dmz: false };
 	var DEMO_DCNOW = { name: "Unnamed_2bec1b", id: "2bec1b43c9a2c523e3bcbeac146109088a0643419e1b39837057632447d93082", as_pi: false };
 	// Mayhem Mobile's copy: one is there, and an update (asked for from the page) runs for a few seconds
-	var DEMO_MM = { runFrom: 0, last: { at: Math.round(Date.now() / 1000) - 5400, result: "current", message: "the copy is the site's latest (5cd25e9)" } };
+	var DEMO_MM = { runFrom: 0, radio: "hackrf", last: { at: Math.round(Date.now() / 1000) - 5400, result: "current", message: "the copy is the site's latest (5cd25e9)" } };
 	function demoMayhem() {
 		var now = Date.now(), run = DEMO_MM.runFrom && now - DEMO_MM.runFrom < 6000;
 		var s = { card: true, running: !!run,
@@ -534,6 +534,7 @@
 				saved_at: Math.round(now / 1000) - 86400 * 2, files: 32, bytes: 8230412, verified: true, verify_message: "",
 				served: !/[?&]smb=open/.test(location.search), not_served_reason: /[?&]smb=open/.test(location.search) ? "card_shared_open" : undefined },
 			card_shared_open: /[?&]smb=open/.test(location.search),
+			radio: DEMO_MM.radio || null,
 			last: DEMO_MM.last, served: { port: 8443, path: "/mayhem-mobile/" } };
 		if (run) s.progress = { done: Math.floor((now - DEMO_MM.runFrom) / 6000 * 32), total: 32 };
 		else if (DEMO_MM.runFrom) {
@@ -1362,6 +1363,12 @@
 			DEMO_MM.runFrom = Date.now();
 			return { started: true };
 		},
+		"pirate.mayhem:set_radio": function (p) {
+			var r = String(p.radio || "");
+			if (r !== "" && r !== "hackrf" && r !== "rtlsdr") return { error: "radio must be hackrf, rtlsdr or empty" };
+			DEMO_MM.radio = r;
+			return { radio: r };
+		},
 		"pirate.cert:status": demoCert,
 		"pirate.cert:set": function (p) {
 			var d = String(p.domain || "").toLowerCase();
@@ -2018,9 +2025,13 @@
 	// action "free": leave the radio to whoever asks for it live — the receiver
 	// on the Listen page (open: the page a feature opens once the radio is
 	// free) or a program on a computer, through the always-on SoapySDR server.
+	// mayhemRadio: the feature is Mayhem Mobile, which is set to this radio (the
+	// radio is freed first, as for the Listen page).
 	var FEATURES = [
 		{ id: "web", label: "Listen in the browser", action: "free", open: "listen", radios: ["hackrf", "rtlsdr"],
 			desc: "A receiver right here: the band on screen and its sound — FM, AM, sideband." },
+		{ id: "mayhem", label: "Mayhem Mobile", action: "free", open: "mayhem", mayhemRadio: true, radios: ["hackrf", "rtlsdr"],
+			desc: "PortaPack Mayhem's receivers in the browser, running on this radio." },
 		{ id: "live", label: "Live SDR on my computer", action: "free", radios: ["hackrf", "rtlsdr"],
 			desc: "Stream the raw radio to SDR++, GQRX, SDRangel or CubicSDR on your PC." },
 		{ id: "adsb", label: "Decode aircraft (ADS-B)", job: "adsb", setRadio: true, radios: ["hackrf", "rtlsdr"],
@@ -2107,6 +2118,20 @@
 		VIEW.appendChild(featPanel); VIEW.appendChild(addrPanel);
 
 		var jobsMap = {};
+		// The radio Mayhem Mobile is set to ("hackrf", "rtlsdr"), or null: either
+		var mayhemRadio = null;
+
+		// The status text and the Mayhem Mobile setting, drawn together (the status of
+		// pirate.mayhem is public, as the rest of what is shown here)
+		function load() {
+			var set = call("pirate.mayhem", "status").then(function (r) {
+				return r && (r.radio === "hackrf" || r.radio === "rtlsdr") ? r.radio : null;
+			}).catch(function () { return null; });
+			return Promise.all([fetchSdrStatus(), set]).then(function (r) {
+				mayhemRadio = r[1];
+				fillFeatures(r[0]);
+			});
+		}
 
 		// The feature currently active on a radio: the one whose job holds
 		// it; "live" when nothing does.
@@ -2118,7 +2143,13 @@
 		}
 
 		function go(feature, kind) {
-			if (feature.action === "free") return call("pirate.sdr", "free", { radio: kind });
+			if (feature.action === "free") {
+				var freed = call("pirate.sdr", "free", { radio: kind });
+				if (!feature.mayhemRadio) return freed;
+				// Mayhem Mobile takes this radio and no other
+				return freed.then(function () { return call("pirate.mayhem", "set_radio", { radio: kind }); })
+					.then(function (r) { if (r && r.error) throw new Error(r.error); return r; });
+			}
 			var p = { job: featureJob(feature, kind) };
 			if (feature.setRadio) p.radio = kind;
 			return call("pirate.sdr", "use", p);
@@ -2128,8 +2159,8 @@
 			statusEl.textContent = "Switching…";
 			// A feature with a page of its own goes there once the radio is free
 			var done = function () {
-				if (feature.open) { LISTEN_RADIO = radio.kind; return setTab(feature.open); }
-				return fetchSdrStatus().then(fillFeatures);
+				if (feature.open) { if (feature.open === "listen") LISTEN_RADIO = radio.kind; return setTab(feature.open); }
+				return load();
 			};
 			var fail = function (e) {
 				if (String(e.message || e) === "unauthorized") return onError(e);
@@ -2157,16 +2188,25 @@
 				var on = f.id === active && !radio.mayhem;
 				var statusEl = el("span", { class: "muted small" });
 				var action;
-				if (f.open && active === "live" && !radio.mayhem)
+				if (f.mayhemRadio && active === "live" && !radio.mayhem)
+					// The radio is free already: Mayhem Mobile is set to it, and opened
+					action = btn("Open", { primary: true, cls: "small", onclick: function () { activate(f, radio, statusEl); } });
+				else if (f.open && !f.mayhemRadio && active === "live" && !radio.mayhem)
 					// The radio is free already: straight to the feature's page
 					action = btn("Open", { primary: true, cls: "small", onclick: function () { LISTEN_RADIO = radio.kind; setTab(f.open); } });
 				else if (on) action = badge("active", "sec-ok");
 				else action = btn("Use", { cls: "small", onclick: function () { activate(f, radio, statusEl); } });
+				// Mayhem Mobile says which radio it is set to: under that one only
+				var set = null;
+				if (f.mayhemRadio && mayhemRadio === radio.kind) {
+					set = badge("set", "sec-neutral");
+					set.title = "Mayhem Mobile is set to this " + RADIO_NAME[radio.kind];
+				}
 				box.appendChild(el("div", { class: "feature" + (on ? " on" : "") },
 					el("div", { class: "feature-main" },
 						el("strong", { text: f.label }),
 						el("div", { class: "descr", text: f.desc })),
-					el("div", { class: "feature-act" }, action, statusEl)));
+					el("div", { class: "feature-act" }, action, set, statusEl)));
 			});
 			return box;
 		}
@@ -2212,7 +2252,7 @@
 			fillAddresses();
 		}
 
-		fetchSdrStatus().then(fillFeatures);
+		load();
 	}
 
 	/* ---------- Listen: a receiver in the page ----------
@@ -6087,12 +6127,15 @@
 
 		var openPanel = panel("Mayhem Mobile");
 		openPanel.appendChild(el("p", { class: "descr", text:
-			"PortaPack Mayhem's receivers, in the browser. The radio it uses is the one plugged into this router (a HackRF, " +
-			"or a PortaPack in HackRF mode), not one on the phone or computer you open it on: the router passes the app's USB " +
-			"requests to it. A PortaPack in Mayhem mode is switched to HackRF mode when you tap CONNECT. Receive only; " +
-			"transmitting is refused. One person at a time: while the Listen page or a decoder job has the radio, Mayhem Mobile " +
-			"can't have it (tap CONNECT again once it is free). Made for Chrome; other browsers are untested. " +
-			"The router keeps its own copy, so it works with no internet." }));
+			"PortaPack Mayhem's receivers, in the browser. The radio it uses is one plugged into this router (a HackRF, " +
+			"a PortaPack in HackRF mode, or an RTL-SDR), not one on the phone or computer you open it on: the router passes the " +
+			"app's USB requests to it. A PortaPack in Mayhem mode is switched to HackRF mode when you tap CONNECT. Receive only: " +
+			"an RTL-SDR can't transmit, and a HackRF's transmitting is refused. One person at a time: while the Listen page or a " +
+			"decoder job has the radio, Mayhem Mobile can't have it (tap CONNECT again once it is free). Made for Chrome; other " +
+			"browsers are untested. The router keeps its own copy, so it works with no internet." }));
+		// Which radio it uses: set on the Receivers page
+		var radioNote = el("p", { class: "descr" });
+		openPanel.appendChild(radioNote);
 		var openWrap = el("div", { class: "toolbar" }, el("span", { class: "muted", text: "Loading…" }));
 		var openNote = el("p", { class: "descr", hidden: "" });
 		openPanel.appendChild(openWrap);
@@ -6173,6 +6216,8 @@
 			openNote.textContent = "The router's own DNS does not answer " + host + ", so a browser can't find it by that name. " +
 				"That is so when this router's DHCP is off for its network, or another DHCP server answers there. Add a DNS entry " +
 				"for " + host + " that points at this router, in the DNS your devices use, or turn this router's DHCP on.";
+			radioNote.textContent = "It uses " + (s.radio === "hackrf" ? "the HackRF" : s.radio === "rtlsdr" ? "the RTL-SDR" :
+				"whichever radio is plugged in") + ". To change that, choose Mayhem Mobile under the radio you want on the Receivers page.";
 			var url = "https://" + host + ":" + (served.port || 8443) + (served.path || "/mayhem-mobile/");
 			var why = !s.card ? "There is no microSD card in the router to keep it on." :
 				!s.copy ? "The router has no copy yet: choose Check now, below." :

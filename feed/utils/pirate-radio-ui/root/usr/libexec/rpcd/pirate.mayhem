@@ -4,17 +4,35 @@
 #
 #   ubus call pirate.mayhem status
 #   ubus call pirate.mayhem update     start a check for a new version, in the background
+#   ubus call pirate.mayhem set_radio '{"radio":"rtlsdr"}'
+#                                      which radio Mayhem Mobile uses: "hackrf",
+#                                      "rtlsdr", or "" for whichever is plugged in
+
+. /usr/share/libubox/jshn.sh
 
 TOOL=${PIRATE_MAYHEM:-/usr/sbin/pirate-mayhem}
 
 case "$1" in
 list)
-	echo '{ "status": {}, "update": {} }'
+	echo '{ "status": {}, "update": {}, "set_radio": { "radio": "str" } }'
 	;;
 call)
 	case "$2" in
 	status) "$TOOL" status ;;
 	update) "$TOOL" start ;;
+	set_radio)
+		read -r input
+		json_load "$input" 2> /dev/null
+		json_get_type kind radio
+		# (no "radio" at all is a mistake, not the same as "" which is either radio)
+		if [ -z "$kind" ]; then
+			echo '{ "error": "radio is needed: hackrf, rtlsdr or empty" }'
+			exit 0
+		fi
+		radio=
+		json_get_var radio radio
+		"$TOOL" set_radio "$radio"
+		;;
 	esac
 	;;
 esac

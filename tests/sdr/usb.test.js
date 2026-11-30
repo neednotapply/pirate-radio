@@ -19,6 +19,9 @@ const { test, run, ok, equal } = require("./harness.js");
 const SCRIPT = fs.readFileSync(path.join(__dirname, "../../feed/utils/pirate-radio-ui/root/usr/share/pirate-mayhem/mayhem-usb.js"), "utf8");
 
 const SERIAL = "0000000000000000a06063c8234e925f";
+const RTL_SERIAL = "00000510";
+const HACKRF_ENTRY = { radio: "hackrf", label: "HackRF One", serial: SERIAL, busy: false, vendorId: 0x1d50, productId: 0x6089 };
+const RTL_ENTRY = { radio: "rtlsdr", label: "Generic RTL2832U", serial: RTL_SERIAL, busy: false, vendorId: 0x0bda, productId: 0x2838 };
 const FRAME = 65536;
 const ALLOWED = [1, 6, 7, 14, 15, 16, 17, 18, 19, 20, 23, 29, 45];
 
@@ -46,8 +49,9 @@ function bytes(dv) { return Buffer.from(dv.buffer, dv.byteOffset, dv.byteLength)
 function startBridge() {
 	const b = {
 		commands: [], clients: [], connections: 0,
-		devices: [{ radio: "hackrf", label: "HackRF One", serial: SERIAL, busy: false }],
+		devices: [Object.assign({}, HACKRF_ENTRY)],
 		portapack: false,
+		mayhemRadio: null,     // the list's mayhem_radio
 		openError: null,       // { code, message }: usb_open fails
 		hang: false,           // ctrl is not answered
 		stall: [],             // requests the device stalls
@@ -55,17 +59,39 @@ function startBridge() {
 		frames: 20,            // frames sent after a receive
 		seq: 0
 	};
-	function list() { return { type: "usb_list", devices: b.devices, portapack_mayhem: b.portapack }; }
+	function list() { return { type: "usb_list", devices: b.devices, portapack_mayhem: b.portapack, mayhem_radio: b.mayhemRadio }; }
+	function sendFrame(c) {
+		const k = c.seq++;
+		const f = Buffer.alloc(8 + FRAME);
+		f[0] = 2;
+		f.writeUInt32LE(k, 4);
+		framePattern(k, FRAME).copy(f, 8);
+		c.conn.send(f);
+	}
+	// An RTL-SDR as Part 5 lets it through: request 0, the register blocks and the tuner's I2C addresses only
+	function rtlCtrl(c, m) {
+		const r = { type: "ctrl", id: m.id };
+		const blockIn = m.index <= 0x0f || m.index === 0x100 || m.index === 0x200;
+		const blockOut = (m.index >= 0x10 && m.index <= 0x1f) || m.index === 0x110 || m.index === 0x210;
+		const tuner = m.value === 0x34 || m.value === 0x74;
+		const n = (m.data || "").length / 2;
+		let allowed = m.request === 0;
+		if (m.dir === "in") allowed = allowed && ((blockIn && (m.length === 1 || m.length === 2)) || (m.index === 0x600 && tuner && m.length >= 1 && m.length <= 32));
+		else allowed = allowed && ((blockOut && (n === 1 || n === 2)) || (m.index === 0x610 && tuner && n >= 1 && n <= 8));
+		if (!allowed) {
+			r.status = "refused";
+			r.message = "not let through: only the RTL-SDR's registers and its tuner are";
+		} else {
+			r.status = "ok";
+			if (m.dir === "in") {
+				r.data = m.index === 0x600 ? "96" + "00".repeat(m.length - 1) : "00".repeat(m.length);
+			} else r.written = n;
+		}
+		c.conn.send(JSON.stringify(r));
+	}
 	function stream(c) {
 		c.seq = 0;
-		const sendOne = function () {
-			const k = c.seq++;
-			const f = Buffer.alloc(8 + FRAME);
-			f[0] = 2;
-			f.writeUInt32LE(k, 4);
-			framePattern(k, FRAME).copy(f, 8);
-			c.conn.send(f);
-		};
+		const sendOne = function () { sendFrame(c); };
 		if (b.frames > 40) {
 			for (let i = 0; i < b.frames; i++) sendOne();
 			return;
@@ -80,6 +106,7 @@ function startBridge() {
 		c.timer = null;
 	}
 	function ctrl(c, m) {
+		if (c.radio === "rtlsdr") { rtlCtrl(c, m); return; }
 		const r = { type: "ctrl", id: m.id };
 		if (ALLOWED.indexOf(m.request) < 0 || (m.request === 1 && m.value > 1)) {
 			r.status = "refused";
@@ -111,9 +138,19 @@ function startBridge() {
 				b.commands.push(m);
 				if (m.cmd === "usb_list") { c.subscribed = true; conn.send(JSON.stringify(list())); }
 				else if (m.cmd === "usb_open") {
+					const radio = m.radio;
 					if (b.openError) conn.send(JSON.stringify({ type: "error", code: b.openError.code, message: b.openError.message }));
-					else {
+					else if (!b.devices.some(function (d) { return d.radio === radio; })) conn.send(JSON.stringify({ type: "error", code: "nodevice", message: "no " + radio }));
+					else if (radio === "rtlsdr") {
 						c.open = true;
+						c.radio = radio;
+						conn.send(JSON.stringify({
+							type: "usb_open", vendorId: 0x0bda, productId: 0x2838, productName: "Blog V4", manufacturerName: "RTL-SDR Blog",
+							serialNumber: RTL_SERIAL, deviceVersion: "1.0.0", usbVersion: "2.0"
+						}));
+					} else {
+						c.open = true;
+						c.radio = radio;
 						conn.send(JSON.stringify({
 							type: "usb_open", vendorId: 7504, productId: 24713, productName: "HackRF One", manufacturerName: "Great Scott Gadgets",
 							serialNumber: SERIAL, deviceVersion: "1.0.4", usbVersion: "2.0"
@@ -127,6 +164,9 @@ function startBridge() {
 					if (b.hang) return;
 					if (!c.open) conn.send(JSON.stringify({ type: "error", code: "badrequest", message: "no device open" }));
 					else ctrl(c, m);
+				} else if (m.cmd === "bulk") {
+					// only an RTL-SDR's stream follows this; a HackRF's follows its transceiver mode
+					if (c.open && c.radio === "rtlsdr") { stopStream(c); if (m.on) stream(c); }
 				} else if (m.cmd === "usb_close") { c.open = false; stopStream(c); }
 			};
 			conn.onclose = function () { stopStream(c); b.clients = b.clients.filter(function (x) { return x !== c; }); };
@@ -137,6 +177,7 @@ function startBridge() {
 		if (portapack !== undefined) b.portapack = portapack;
 		b.clients.forEach(function (c) { if (c.subscribed) c.conn.send(JSON.stringify(list())); });
 	};
+	b.inject = function (n) { b.clients.forEach(function (c) { for (let i = 0; i < n; i++) sendFrame(c); }); };
 	b.gone = function (reason) {
 		b.clients.forEach(function (c) { c.open = false; stopStream(c); c.conn.send(JSON.stringify({ type: "usb_gone", reason: reason })); });
 	};
@@ -597,6 +638,29 @@ test("a list that loses the open device ends its reads", async function () {
 		bridge.change([]);
 		equal(await read, "NetworkError", "rejected");
 		equal(dev.opened, false, "closed");
+		// the bridge is told it is let go of (a setting changed under the page may not have ended its hold)
+		await waitFor(function () { return bridge.commands.some(function (c) { return c.cmd === "usb_close"; }); }, "usb_close");
+		equal(bridge.commands.filter(function (c) { return c.cmd === "usb_close"; }).length, 1, "once");
+		await dev.close();
+		await sleep(100);
+		equal(bridge.commands.filter(function (c) { return c.cmd === "usb_close"; }).length, 1, "and close() after it sends no second one");
+	} finally {
+		p.stop();
+		bridge.close();
+	}
+});
+
+test("a list that loses a device that is not open sends no usb_close", async function () {
+	const bridge = await startBridge();
+	bridge.frames = 0;
+	const p = page(bridge);
+	try {
+		const dev = (await p.usb.getDevices())[0];
+		ok(dev, "listed");
+		bridge.change([]);
+		await waitFor(function () { return p.events.some(function (e) { return e[0] === "disconnect"; }); }, "disconnect");
+		await sleep(100);
+		equal(bridge.commands.filter(function (c) { return c.cmd === "usb_close"; }).length, 0, "nothing to let go of");
 	} finally {
 		p.stop();
 		bridge.close();
@@ -677,6 +741,305 @@ test("close() lets go, and the reads waiting reject", async function () {
 		// the device is still the router's: it can be opened again
 		await dev.open();
 		ok(dev.opened, "reopened");
+	} finally {
+		p.stop();
+		bridge.close();
+	}
+});
+
+/* ---------- the RTL-SDR ---------- */
+
+const RTL_FILTERS = [
+	{ vendorId: 0x0bda, productId: 0x2832 }, { vendorId: 0x0bda, productId: 0x2838 }, { vendorId: 0x0ccd, productId: 0x00a9 },
+	{ vendorId: 0x0ccd, productId: 0x00b3 }, { vendorId: 0x1554, productId: 0x5020 }, { vendorId: 0x185b, productId: 0x0620 },
+	{ vendorId: 0x185b, productId: 0x0650 }, { vendorId: 0x1f4d, productId: 0xb803 }, { vendorId: 0x1f4d, productId: 0xc803 }
+];
+const HACKRF_FILTERS = [
+	{ vendorId: 0x1d50, productId: 0x6089 }, { vendorId: 0x1d50, productId: 0x604b }, { vendorId: 0x1d50, productId: 0xcc15 }
+];
+const MAYHEM_SERIAL_FILTER = { vendorId: 0x1d50, productId: 0x6018 };
+const BOTH_FILTERS = HACKRF_FILTERS.concat([MAYHEM_SERIAL_FILTER], RTL_FILTERS);   // what main.ts's chooser asks for
+
+// What rtlsdr.ts does from open() to its first read: the registers, the dummy read after a demodulator
+// write, the tuner probe over I2C (the part answers bit-reversed), a GPIO read-modify-write, the FIFO reset
+async function rtlBringUp(dev) {
+	await dev.open();
+	if (dev.configuration === null) await dev.selectConfiguration(1);
+	await dev.claimInterface(0);
+	const alt = dev.configuration.interfaces[0].alternate;
+	const ep = alt.endpoints.find(function (e) { return e.type === "bulk" && e.direction === "in"; });
+	ok(ep, "a bulk IN endpoint");
+	equal(ep.endpointNumber, 1, "the bulk IN endpoint");
+	await dev.clearHalt("in", 1);
+	const out = async function (value, index, data, what) {
+		const r = await dev.controlTransferOut(SETUP(0, value, index), new Uint8Array(data));
+		equal(r.status, "ok", what);
+		return r;
+	};
+	await out(0x2000, 0x0110, [0x09], "USB_SYSCTL");
+	await out(0x2158, 0x0110, [0x00, 0x02], "USB_EPA_MAXPKT");
+	await out(0x2148, 0x0110, [0x10, 0x02], "USB_EPA_CTL (the FIFO reset: nothing is queued yet)");
+	await out(0x0120, 0x0011, [0x14], "a demodulator write, page 1");
+	const dummy = await dev.controlTransferIn(SETUP(0, 0x0120, 0x000a), 1);
+	equal(dummy.status, "ok", "the dummy read of page 0x0a");
+	const wide = await dev.controlTransferIn(SETUP(0, 0x0020, 0x0000), 2);
+	equal(wide.data.byteLength, 2, "a two byte demodulator read");
+	const gpio = await dev.controlTransferIn(SETUP(0, 0x3004, 0x0200), 1);
+	equal(gpio.status, "ok", "a GPIO read in the system block");
+	await out(0x3004, 0x0210, [0x01], "a GPIO write in the system block");
+	const probe = await dev.controlTransferIn(SETUP(0, 0x34, 0x0600), 1);
+	equal(probe.status, "ok", "the tuner probe over I2C");
+	equal(probe.data.getUint8(0), 0x96, "register 0 of an R820T, as the part sends it (bit-reversed 0x69)");
+	await out(0x34, 0x0610, [0x05, 0x83, 0x32, 0x75, 0xc0, 0x40, 0xd6, 0x6c], "an I2C write to the tuner: the address byte and seven registers");
+}
+
+test("an RTL-SDR in the list: a device object of its own with its ids, names and one bulk IN endpoint; the app's own checks of it hold", async function () {
+	const bridge = await startBridge();
+	bridge.devices = [Object.assign({}, RTL_ENTRY)];
+	const p = page(bridge);
+	try {
+		const a = await p.usb.getDevices();
+		equal(a.length, 1, "one device");
+		const dev = a[0];
+		equal(dev.vendorId, 0x0bda, "vendor");
+		equal(dev.productId, 0x2838, "product");
+		ok(RTL_FILTERS.some(function (f) { return f.vendorId === dev.vendorId && f.productId === dev.productId; }), "rtlsdr.ts says it is an RTL-SDR");
+		ok(!HACKRF_FILTERS.some(function (f) { return f.vendorId === dev.vendorId && f.productId === dev.productId; }), "hackrf.ts says it is not a HackRF");
+		equal(dev.serialNumber, RTL_SERIAL, "serial");
+		equal(dev.productName, "Generic RTL2832U", "name from the list");
+		equal(dev.configurations[0].interfaces[0].alternate.endpoints.length, 1, "bulk IN only");
+		equal(dev.configuration, null, "no configuration chosen yet");
+		ok((await p.usb.getDevices())[0] === dev, "the same object again");
+		ok((await p.usb.requestDevice({ filters: BOTH_FILTERS })) === dev, "requestDevice with the filters main.ts asks for (both kinds)");
+		ok((await p.usb.requestDevice({ filters: RTL_FILTERS })) === dev, "and with the RTL-SDR filters alone");
+		let err = null;
+		await p.usb.requestDevice({ filters: HACKRF_FILTERS }).catch(function (e) { err = e; });
+		ok(err && err.name === "NotFoundError" && /RTL-SDR/.test(err.message), "HackRF filters alone: NotFoundError, naming what is there: " + (err && err.message));
+		equal(bridge.commands.filter(function (c) { return c.cmd === "usb_switch"; }).length, 0, "a radio was in the list: nothing to switch");
+	} finally {
+		p.stop();
+		bridge.close();
+	}
+});
+
+test("the RTL-SDR bring-up as rtlsdr.ts does it, then bulk on at the first read, sixteen reads of 65536 in flight, in order and whole", async function () {
+	const bridge = await startBridge();
+	bridge.devices = [Object.assign({}, RTL_ENTRY)];
+	const p = page(bridge);
+	try {
+		const dev = (await p.usb.getDevices())[0];
+		await rtlBringUp(dev);
+		ok(dev.opened, "opened");
+		const open = bridge.commands.filter(function (c) { return c.cmd === "usb_open"; });
+		equal(open.length, 1, "one usb_open");
+		equal(open[0].radio, "rtlsdr", "for the RTL-SDR");
+		equal(dev.manufacturerName, "RTL-SDR Blog", "manufacturer from usb_open (rtlsdr.ts tells a Blog V4 by it)");
+		equal(dev.productName, "Blog V4", "product from usb_open");
+		equal(dev.productId, 0x2838, "product id");
+		const bulks = function () { return bridge.commands.filter(function (c) { return c.cmd === "bulk"; }); };
+		equal(bulks().length, 0, "no bulk before the first read: bring-up is registers alone");
+		equal(bridge.clients[0].seq, 0, "and no frame");
+		const reads = [];
+		for (let i = 0; i < 16; i++) reads.push(dev.transferIn(1, FRAME));
+		const got = await Promise.all(reads);
+		equal(bulks().length, 1, "one bulk, at the first read, not at every read");
+		equal(bulks()[0].on, true, "on");
+		for (let i = 0; i < 16; i++) {
+			equal(got[i].status, "ok", "read " + i + " ok");
+			equal(got[i].data.byteLength, FRAME, "read " + i + " whole");
+			equal(got[i].data.byteOffset, 0, "read " + i + " starts its buffer");
+			equal(got[i].data.buffer.byteLength, FRAME, "read " + i + " has a buffer of its own");
+			ok(bytes(got[i].data).equals(framePattern(i, FRAME)), "read " + i + " carries frame " + i);
+		}
+		const more = await dev.transferIn(1, FRAME);
+		ok(bytes(more.data).equals(framePattern(16, FRAME)), "a further read gets the next frame");
+		equal(bulks().length, 1, "still one bulk");
+		// a request the bridge does not let through is a stall for the driver, as for a HackRF
+		equal((await dev.controlTransferIn(SETUP(0, 0xa0, 0x0600), 1)).status, "stall", "the EEPROM's I2C address is refused");
+		equal((await dev.controlTransferOut(SETUP(0, 0x0000, 0x0310), new Uint8Array([1]))).status, "stall", "so is a block that is not let through");
+		await dev.releaseInterface(0);
+		await dev.close();
+		await waitFor(function () { return bridge.commands.some(function (c) { return c.cmd === "usb_close"; }); }, "usb_close");
+		equal(dev.opened, false, "closed");
+		// opened again: the stream is asked for again with its first read
+		await dev.open();
+		const again = dev.transferIn(1, FRAME);
+		await waitFor(function () { return bulks().length === 2; }, "a second bulk on");
+		equal((await again).status, "ok", "and it reads");
+	} finally {
+		p.stop();
+		bridge.close();
+	}
+});
+
+test("an RTL-SDR's FIFO reset, once answered, drops the frames waiting for reads: they are from before it", async function () {
+	const bridge = await startBridge();
+	bridge.devices = [Object.assign({}, RTL_ENTRY)];
+	bridge.frames = 6;
+	const p = page(bridge);
+	try {
+		const dev = (await p.usb.getDevices())[0];
+		await rtlBringUp(dev);
+		// one read starts the stream; six frames come and nobody reads them
+		const first = await dev.transferIn(1, FRAME);
+		ok(bytes(first.data).equals(framePattern(0, FRAME)), "frame 0");
+		await waitFor(function () { return bridge.clients[0].seq >= 6; }, "the frames sent");
+		await sleep(80);
+		// the 0x1002 half (what the app writes first when it changes the rate): the queue goes
+		const r = await dev.controlTransferOut(SETUP(0, 0x2148, 0x0110), new Uint8Array([0x10, 0x02]));
+		equal(r.status, "ok", "the reset write");
+		let got = null;
+		const read = dev.transferIn(1, FRAME).then(function (x) { got = x; });
+		await sleep(100);
+		equal(got, null, "the frames of before the reset are not handed out");
+		bridge.inject(1);
+		await read;
+		ok(bytes(got.data).equals(framePattern(6, FRAME)), "the first read after it gets the first frame after it (6)");
+		// the 0x0000 half drops nothing, nor does any other write
+		bridge.inject(2);
+		await sleep(80);
+		equal((await dev.controlTransferOut(SETUP(0, 0x2148, 0x0110), new Uint8Array([0x00, 0x00]))).status, "ok", "0x0000 written");
+		equal((await dev.controlTransferOut(SETUP(0, 0x2000, 0x0110), new Uint8Array([0x10, 0x02]))).status, "ok", "another register written");
+		ok(bytes((await dev.transferIn(1, FRAME)).data).equals(framePattern(7, FRAME)), "frames 7 and 8 were kept");
+		ok(bytes((await dev.transferIn(1, FRAME)).data).equals(framePattern(8, FRAME)), "in order");
+	} finally {
+		p.stop();
+		bridge.close();
+	}
+});
+
+test("a HackRF's reads do not send bulk, and the bytes of an RTL-SDR's FIFO reset are an ordinary request to it", async function () {
+	const bridge = await startBridge();
+	const p = page(bridge);
+	try {
+		const dev = (await p.usb.getDevices())[0];
+		await bringUp(dev);
+		equal((await dev.controlTransferOut(SETUP(1, 1))).status, "ok", "receive");
+		await dev.transferIn(1, FRAME);
+		equal(bridge.commands.filter(function (c) { return c.cmd === "bulk"; }).length, 0, "no bulk for a HackRF: its stream follows its transceiver mode");
+		await sleep(60);
+		await dev.controlTransferOut(SETUP(0, 0x2148, 0x0110), new Uint8Array([0x10, 0x02]));
+		ok(bytes((await dev.transferIn(1, FRAME)).data).equals(framePattern(1, FRAME)), "the queue is as it was");
+	} finally {
+		p.stop();
+		bridge.close();
+	}
+});
+
+test("two radios: two device objects, a HackRF first; each opens with its own radio; only one at a time; the chooser's filters give the HackRF first", async function () {
+	const bridge = await startBridge();
+	bridge.devices = [Object.assign({}, RTL_ENTRY), Object.assign({}, HACKRF_ENTRY)];   // the order the bridge says does not matter
+	const p = page(bridge);
+	try {
+		const ds = await p.usb.getDevices();
+		equal(ds.length, 2, "two devices");
+		ok(ds[0] !== ds[1], "two objects");
+		equal(ds[0].productId, 0x6089, "the HackRF first");
+		equal(ds[1].productId, 0x2838, "then the RTL-SDR");
+		equal(ds[0].serialNumber, SERIAL, "its serial");
+		equal(ds[1].serialNumber, RTL_SERIAL, "and the other's");
+		equal(ds[0].configurations[0].interfaces[0].alternate.endpoints.length, 2, "the HackRF has bulk OUT too");
+		equal(ds[1].configurations[0].interfaces[0].alternate.endpoints.length, 1, "the RTL-SDR has not");
+		ok((await p.usb.requestDevice({ filters: BOTH_FILTERS })) === ds[0], "both kinds asked for: the HackRF");
+		ok((await p.usb.requestDevice({ filters: RTL_FILTERS })) === ds[1], "RTL-SDR filters: the RTL-SDR");
+		ok((await p.usb.requestDevice({ filters: HACKRF_FILTERS })) === ds[0], "HackRF filters: the HackRF");
+		ok((await p.usb.requestDevice({})) === ds[0], "no filters: the first");
+		equal(p.events.length, 0, "what was there when the page began is not news");
+		await bringUp(ds[0]);
+		let err = null;
+		await ds[1].open().catch(function (e) { err = e; });
+		ok(err && err.name === "InvalidStateError", "the other radio does not open while this one is: " + (err && err.message));
+		equal(bridge.commands.filter(function (c) { return c.cmd === "usb_open"; }).length, 1, "and the bridge was not asked");
+		await ds[0].close();
+		await ds[1].open();
+		ok(ds[1].opened && !ds[0].opened, "the RTL-SDR, once the HackRF is closed");
+		equal(bridge.commands.filter(function (c) { return c.cmd === "usb_open"; }).map(function (c) { return c.radio; }).join(","), "hackrf,rtlsdr", "each with its own radio");
+		// the radios come and go one at a time, as events about the one that did
+		await ds[1].close();
+		bridge.change([Object.assign({}, HACKRF_ENTRY)]);
+		await waitFor(function () { return p.events.length >= 1; }, "disconnect");
+		equal(p.events.length, 1, "one event");
+		equal(p.events[0][0], "disconnect", "the RTL-SDR went");
+		ok(p.events[0][1] === ds[1], "it is that device");
+		bridge.change([Object.assign({}, HACKRF_ENTRY), Object.assign({}, RTL_ENTRY)]);
+		await waitFor(function () { return p.events.length >= 2; }, "connect");
+		equal(p.events[1][0], "connect", "and came back");
+		ok(p.events[1][1] === ds[1], "the same object");
+		equal(p.events.length, 2, "the HackRF, which never left, is no event");
+	} finally {
+		p.stop();
+		bridge.close();
+	}
+});
+
+test("a list for one radio (Mayhem Mobile is set to it): only that device; no switch is asked for when it is the RTL-SDR it is set to", async function () {
+	const bridge = await startBridge();
+	bridge.devices = [Object.assign({}, RTL_ENTRY)];
+	bridge.mayhemRadio = "rtlsdr";
+	const p = page(bridge);
+	try {
+		const ds = await p.usb.getDevices();
+		equal(ds.length, 1, "one device");
+		equal(ds[0].productId, 0x2838, "the RTL-SDR");
+		// a HackRF plugged in too is left out of the list: no event
+		bridge.change([Object.assign({}, RTL_ENTRY)]);
+		await sleep(50);
+		equal(p.events.length, 0, "no event");
+		// set to the HackRF instead, with only the dongle plugged in: the list has nothing
+		bridge.mayhemRadio = "hackrf";
+		bridge.change([]);
+		await waitFor(function () { return p.events.length >= 1; }, "disconnect");
+		equal(p.events[0][0], "disconnect", "the RTL-SDR is gone from the list");
+		equal((await p.usb.getDevices()).length, 0, "none");
+		let err = null;
+		await p.usb.requestDevice({ filters: BOTH_FILTERS }).catch(function (e) { err = e; });
+		ok(err && err.name === "NotFoundError" && /no HackRF/.test(err.message) && !/RTL/.test(err.message), "NotFoundError for the HackRF it is set to: " + (err && err.message));
+		bridge.mayhemRadio = "rtlsdr";
+		bridge.change([]);
+		await sleep(50);
+		const switches = function () { return bridge.commands.filter(function (c) { return c.cmd === "usb_switch"; }).length; };
+		const before = switches();
+		err = null;
+		await p.usb.requestDevice({ filters: BOTH_FILTERS }).catch(function (e) { err = e; });
+		ok(err && err.name === "NotFoundError" && /no RTL-SDR/.test(err.message), "NotFoundError for the RTL-SDR: " + (err && err.message));
+		equal(switches(), before, "a PortaPack cannot be an RTL-SDR: no switch asked for");
+		bridge.change([Object.assign({}, RTL_ENTRY)]);
+		await waitFor(function () { return p.events.length >= 2; }, "connect");
+		equal(p.events[1][0], "connect", "the RTL-SDR is a connect");
+		equal(p.events[1][1].productId, 0x2838, "its device");
+	} finally {
+		p.stop();
+		bridge.close();
+	}
+});
+
+test("usb_gone for an RTL-SDR: its reads reject, and it is not taken back until a list has lost it and shown it again; the other radio is not touched", async function () {
+	const bridge = await startBridge();
+	bridge.devices = [Object.assign({}, HACKRF_ENTRY), Object.assign({}, RTL_ENTRY)];
+	bridge.frames = 0;   // the stream is asked for and gives nothing: the read waits
+	const p = page(bridge);
+	try {
+		const ds = await p.usb.getDevices();
+		const rtl = ds[1];
+		await rtlBringUp(rtl);
+		const read = rtl.transferIn(1, FRAME).then(function () { return "ok"; }, function (e) { return e.name; });
+		await waitFor(function () { return bridge.commands.some(function (c) { return c.cmd === "bulk"; }); }, "bulk");
+		bridge.gone("the radio was handed to another job");
+		equal(await read, "NetworkError", "the read rejects");
+		equal(rtl.opened, false, "closed");
+		await waitFor(function () { return p.events.length >= 1; }, "disconnect");
+		equal(p.events.length, 1, "one event");
+		ok(p.events[0][0] === "disconnect" && p.events[0][1] === rtl, "for the RTL-SDR");
+		bridge.change([Object.assign({}, HACKRF_ENTRY), Object.assign({}, RTL_ENTRY)]);
+		await sleep(60);
+		equal(p.events.length, 1, "a list that still has it: no connect");
+		bridge.change([Object.assign({}, HACKRF_ENTRY)]);
+		await sleep(60);
+		bridge.change([Object.assign({}, HACKRF_ENTRY), Object.assign({}, RTL_ENTRY)]);
+		await waitFor(function () { return p.events.length >= 2; }, "connect");
+		ok(p.events[1][0] === "connect" && p.events[1][1] === rtl, "back, as a connect");
+		equal(ds[0].opened, false, "the HackRF was never open");
+		equal(p.events.length, 2, "and made no event");
 	} finally {
 		p.stop();
 		bridge.close();
