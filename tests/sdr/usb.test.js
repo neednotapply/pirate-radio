@@ -84,7 +84,7 @@ function startBridge() {
 		} else {
 			r.status = "ok";
 			if (m.dir === "in") {
-				r.data = m.index === 0x600 ? "96" + "00".repeat(m.length - 1) : "00".repeat(m.length);
+				r.data = m.index === 0x600 ? "69" + "00".repeat(m.length - 1) : "00".repeat(m.length);
 			} else r.written = n;
 		}
 		c.conn.send(JSON.stringify(r));
@@ -761,7 +761,7 @@ const MAYHEM_SERIAL_FILTER = { vendorId: 0x1d50, productId: 0x6018 };
 const BOTH_FILTERS = HACKRF_FILTERS.concat([MAYHEM_SERIAL_FILTER], RTL_FILTERS);   // what main.ts's chooser asks for
 
 // What rtlsdr.ts does from open() to its first read: the registers, the dummy read after a demodulator
-// write, the tuner probe over I2C (the part answers bit-reversed), a GPIO read-modify-write, the FIFO reset
+// write, the tuner probe over I2C (register 0 as it comes: 0x69), a GPIO read-modify-write, the FIFO reset
 async function rtlBringUp(dev) {
 	await dev.open();
 	if (dev.configuration === null) await dev.selectConfiguration(1);
@@ -789,7 +789,7 @@ async function rtlBringUp(dev) {
 	await out(0x3004, 0x0210, [0x01], "a GPIO write in the system block");
 	const probe = await dev.controlTransferIn(SETUP(0, 0x34, 0x0600), 1);
 	equal(probe.status, "ok", "the tuner probe over I2C");
-	equal(probe.data.getUint8(0), 0x96, "register 0 of an R820T, as the part sends it (bit-reversed 0x69)");
+	equal(probe.data.getUint8(0), 0x69, "register 0 of an R820T, as the part sends it: the check value rtlsdr.ts compares it with");
 	await out(0x34, 0x0610, [0x05, 0x83, 0x32, 0x75, 0xc0, 0x40, 0xd6, 0x6c], "an I2C write to the tuner: the address byte and seven registers");
 }
 

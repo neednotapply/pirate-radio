@@ -568,9 +568,11 @@ static int sim_ctrl(int in, int req, int val, int idx, unsigned char *buf, int l
 }
 
 /* The tuner's registers as the dongle returns them to a read (the R82xx hands
-   its registers back bit-reversed): register 0 is 0x69 (the check value), the
-   PLL says it has locked, the filter calibration came out as 8. */
-static const unsigned char sim_tuner_regs[5] = { 0x96, 0x00, 0x02, 0x00, 0x10 };
+   its registers back bit-reversed): register 0 is 0x69 as it comes, the check
+   value librtlsdr and the app's driver compare it with unreversed (a real
+   R820T on the router answered 69 01 fd ff 07), the PLL says it has locked,
+   the filter calibration came out as 8. */
+static const unsigned char sim_tuner_regs[5] = { 0x69, 0x00, 0x02, 0x00, 0x10 };
 
 /* A control request to the simulated RTL-SDR (its whitelist has been through):
    what the app's driver reads while it brings the dongle up is answered as an

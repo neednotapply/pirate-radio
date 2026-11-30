@@ -649,14 +649,15 @@ def t_rtl_ctrl(env, scheme):
             ws2.close()
         take(ws, radio="rtlsdr")
 
-        # the tuner probe: the I2C read at 0x34, register 0 as the R82xx hands it back (0x69, bit-reversed)
+        # the tuner probe: the I2C read at 0x34, register 0 as a real R820T hands it back (0x69, what the
+        # app's driver and librtlsdr compare it with, unreversed)
         r = rtl_in(ws, 0x0600, 0x34, 1)
-        check(r["status"] == "ok" and r["data"] == "96", "the tuner probe answers 0x96: %s" % r)
+        check(r["status"] == "ok" and r["data"] == "69", "the tuner probe answers 0x69: %s" % r)
         r = rtl_in(ws, 0x0600, 0x34, 5)
-        check(r["status"] == "ok" and len(bytes.fromhex(r["data"])) == 5 and r["data"].startswith("96"),
+        check(r["status"] == "ok" and len(bytes.fromhex(r["data"])) == 5 and r["data"].startswith("69"),
               "five tuner registers: %s" % r)
         r = rtl_in(ws, 0x0600, 0x74, 1)
-        check(r["status"] == "ok" and r["data"] != "96", "no R828D answers at 0x74: %s" % r)
+        check(r["status"] == "ok" and r["data"] != "69", "no R828D answers at 0x74: %s" % r)
         r = rtl_in(ws, 0x0600, 0x34, 32)
         check(r["status"] == "ok" and len(bytes.fromhex(r["data"])) == 32, "32 bytes of the I2C bus: %s" % r)
 

@@ -626,7 +626,8 @@ every 30 s; the `usb_list` that shows the HackRF says when it is back).
   band as Part 3's `--sim` (so tuning moves the stations).
 - `--sim` has a simulated RTL-SDR as well (`"label":"RTL-SDR (sim)"`, USB
   0bda:2838, serial `"00000510"`): it answers the I2C read at 0x34 as an
-  R820T does (register 0 is 0x69, which the tuner sends bit-reversed: 0x96),
+  R820T does (register 0 is 0x69 as it comes, the value the app's driver
+  checks for; the other registers bit-reversed, as the tuner sends them),
   takes every other request let through, and after a `bulk` on streams
   offset-binary IQ from the simulated band at the rate the resampler
   registers set (page 1, 0x9f and 0xa1: 28.8 MHz times 2^22 over that
