@@ -351,7 +351,7 @@ check "soapy: SoapySDRServer --bind" has "$T/calls.log" "SoapySDRServer --bind$"
 echo "# job: the web UI's receiver"
 : > "$T/calls.log"
 run_job websdr 3
-check "websdr: pirate-websdr on port 8073, told where to say which radio it holds" has "$T/calls.log" "pirate-websdr --port 8073 --state-file $PIRATE_STATE/websdr$"
+check "websdr: pirate-websdr on port 8073 (and wss on 8074 with pirate-cert's certificate), told where to say which radio it holds" has "$T/calls.log" "pirate-websdr --port 8073 --tls-port 8074 --cert-dir /etc/pirate-cert --state-file $PIRATE_STATE/websdr$"
 
 echo "# configuration errors"
 uci set pirate-radio.bogus=job

@@ -358,6 +358,291 @@ half read between two calls. It does not yet.)
   about a twelfth of one desktop core, 9.6 Msps under a fifth
   (`node tests/sdr/bench.js`).
 
+## Part 5. Mayhem Mobile on the router's radio: USB pass-through over wss
+
+Mayhem Mobile (a copy of it is served from the microSD card on port 8443;
+see `pirate-mayhem`) drives a HackRF over WebUSB with its own driver. In the
+router's copy the radio is the router's: a stand-in for WebUSB (Part 6)
+hands each USB request the app's HackRF driver makes to this bridge, which
+makes it on the HackRF plugged into the router, and sends the HackRF's
+sample stream back. The app's driver runs unchanged; nothing in it knows the
+radio is not on its own USB port.
+
+```
+ app's HackRF driver --WebUSB calls--> mayhem-usb.js ==wss (JSON + binary)==> pirate-websdr --libusb--> HackRF
+ browser, the app's JS                 browser, ours                            router, C
+```
+
+**Receive only.** Transmitting, and anything that writes the radio's
+firmware or its flash, is refused here (the list of requests below), whatever
+the page asks. The pass-through is as open as the Listen page: no password,
+the router's network only, the Origin check of Part 3.
+
+### Encrypted WebSocket (wss)
+
+The app is an HTTPS page (port 8443), and a browser will not open a plain
+`ws://` socket from one. So:
+
+- `--tls-port N` (the `websdr` job passes 8074) listens for WebSockets over
+  TLS, beside the plain port. Both ports speak everything in Parts 1 and 5.
+- `--cert-dir DIR` (the job passes `/etc/pirate-cert`, `pirate-cert`'s
+  directory): `server.crt` and `server.key` (PEM; the key EC P-256 or RSA)
+  are the certificate and key; `domain`, if there, is the user's domain (see
+  the Origin check). The pair is loaded again when either file's mtime or
+  size has changed, looked at as each TLS connection comes in; a pair that
+  does not load is logged and the one before kept.
+- OpenSSL (libssl). TLS 1.2 and 1.3, ChaCha20-Poly1305 only:
+  `TLS_CHACHA20_POLY1305_SHA256`; `ECDHE-ECDSA-CHACHA20-POLY1305`,
+  `ECDHE-RSA-CHACHA20-POLY1305`. The router has no AES hardware: measured on
+  it, OpenSSL's ChaCha20-Poly1305 does 22 MB/s and AES-128-GCM 8 MB/s, and a
+  HackRF at 2 Msps is 4 MB/s.
+- Non-blocking throughout: the TLS handshake is driven by `poll()` like the
+  rest (`SSL_ERROR_WANT_READ`/`WANT_WRITE`); a client that has not finished
+  it in 10 s is dropped. `SSL_MODE_ENABLE_PARTIAL_WRITE` and
+  `SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER`; a write that returned `WANT_*` is
+  retried with the same bytes. A TLS client counts against `--max-clients`
+  like any other.
+- **Origin check** (Part 3), widened: the host may also be `mayhem.lan`, or
+  `mayhem.` followed by the contents of `<cert-dir>/domain` (read at each
+  handshake, whitespace trimmed). These are the names Mayhem Mobile's copy is
+  opened at. The Origin's host must still be the request's Host's host.
+- A TLS port that cannot be had costs the TLS port only: if OpenSSL is not
+  built in (`make TLS=0`), the TLS library cannot start, or the port cannot be
+  bound (somebody else has it), the bridge logs "no TLS: ..." and goes on
+  with the plain port, so the Listen page does not depend on it. (A
+  `--tls-port` with no `--cert-dir`, or the same as `--port`, is still a
+  usage error.)
+
+### Commands, client to bridge (text frames, flat JSON as in Part 1)
+
+| `cmd` | Fields | Effect |
+|---|---|---|
+| `usb_list` | | Answered with `usb_list`; from then on this client also gets `usb_list` whenever it changes. |
+| `usb_open` | `radio`: `"hackrf"` | Take the HackRF, for this client alone. Answered `usb_open` (what the device is) or `error` (`busy`, `nodevice`, `switching`). May be answered after a wait (the gentle rules below): the client waits up to 10 s. From the client that has the device already: the same `usb_open` again, and nothing changes (a stream that runs goes on). |
+| `usb_switch` | | The page's CONNECT was tapped and the list shows no HackRF: if a PortaPack in Mayhem mode is plugged in and no HackRF is, ask it to switch to HackRF mode (as `usb_open`'s `switching` does, at most once every 30 s). Answered `usb_switch` with `state`: `"switching"` (it was asked now), `"wait"` (asked less than 30 s ago, or that `ubus` still runs), or `"none"` (nothing to switch). Nothing else asks for a switch but this and `usb_open`; a list never does. |
+| `ctrl` | `id` (number, the client's), `dir` (`"in"` or `"out"`), `request`, `value`, `index` (0-65535 each); `length` (`in`: 0-256); `data` (`out`: hex, at most 64 bytes, may be empty) | One USB control transfer, type vendor, recipient device, on the device this client has open. Answered with `ctrl` and the same `id`, in the order asked. |
+| `usb_close` | | Let go of the HackRF (it is left with its transceiver off and antenna power off). |
+
+`ctrl` before a `usb_open` succeeded, or after the device went: `error`
+`badrequest`.
+
+**The requests let through** (libhackrf's numbering; type vendor, recipient
+device), each in one direction and with the length the app's driver
+(`hackrf.ts`) sends while receiving, and nothing else:
+
+- `in`, with `length` at most: 14 `BOARD_ID_READ` (1); 15
+  `VERSION_STRING_READ` (255); 18 `BOARD_PARTID_SERIALNO_READ` (24); 19
+  `SET_LNA_GAIN` (1); 20 `SET_VGA_GAIN` (1); 45 `BOARD_REV_READ` (1).
+- `out`, with `data` exactly this long: 6 `SAMPLE_RATE_SET` (8 bytes); 16
+  `SET_FREQ` (8 bytes); and with no data: 1 `SET_TRANSCEIVER_MODE`, with
+  `value` 0 (off) or 1 (receive) only; 7 `BASEBAND_FILTER_BANDWIDTH_SET`; 17
+  `AMP_ENABLE`; 23 `ANTENNA_ENABLE`; 29 `SET_HW_SYNC_MODE`.
+
+Anything else (a request in the other direction or of another length;
+transmit, transmit gain (21, which the app sends only to transmit), SPI
+flash, CPLD, reset, sweep, ...) is not sent to the device: `ctrl` with
+`status` `"refused"`.
+
+### Bulk IN: the sample stream
+
+After a `SET_TRANSCEIVER_MODE` receive that the device took, the bridge reads
+the HackRF's bulk IN endpoint (0x81) without pause (libusb asynchronous
+transfers: 8 of 65536 bytes in flight, as many as there were before being
+resubmitted as each completes) and sends each completed transfer to the
+client as one binary frame:
+
+```
+byte 0      0x02          frame kind: USB bulk IN (the bytes as the device gave them)
+byte 1      flags         bit 0 (0x01): bytes were lost before this frame
+                          (this client was too slow, or a transfer failed)
+bytes 2-3   0             reserved
+bytes 4-7   sequence      unsigned 32-bit, little-endian; +1 for every transfer
+                          completed with data since streaming started
+bytes 8...  the transfer's bytes (for a HackRF: I0 Q0 I1 Q1 ... as int8)
+```
+
+A transceiver-off request stops it (transfers cancelled after the request
+went through). A slow client loses frames as in Part 3 (one in hand plus
+about 150 ms of socket buffer): counted, the next one flagged. Zero-length
+transfers are resubmitted and not sent.
+
+### Messages, bridge to client
+
+```json
+{"type":"usb_list","devices":[{"radio":"hackrf","label":"HackRF One","serial":"0000000000000000a06063c8234e925f","busy":false}],"portapack_mayhem":false}
+```
+The radios the pass-through can open: a HackRF (USB 1d50:6089, 1d50:604b or
+1d50:cc15) on the router's USB. Read from sysfs (`/sys/bus/usb/devices`, or
+`$PIRATE_SYSFS/bus/usb/devices`), never by opening a device, every 2 s while
+any client has asked for the list. `label`: the device's USB product string,
+or "HackRF". `busy`: the bridge has the radio for someone else (any client
+streaming it, through Part 1 or here), or SIGUSR1 handed it to a job less
+than 15 s ago. `portapack_mayhem`: a PortaPack in Mayhem mode (1d50:6018) is
+plugged in.
+
+```json
+{"type":"usb_switch","state":"switching"}
+```
+The answer to `usb_switch`: `state` is `"switching"`, `"wait"` or `"none"`.
+
+```json
+{"type":"usb_open","vendorId":7504,"productId":24713,"productName":"HackRF One","manufacturerName":"Great Scott Gadgets","serialNumber":"0000000000000000a06063c8234e925f","deviceVersion":"1.0.4","usbVersion":"2.0"}
+```
+From the device descriptor and its strings (a string the device does not
+have is `""`).
+
+```json
+{"type":"ctrl","id":7,"status":"ok","data":"02"}
+{"type":"ctrl","id":8,"status":"ok","written":8}
+{"type":"ctrl","id":9,"status":"refused","message":"not let through: transmitting, and writing the radio's firmware, are off here"}
+```
+`status`: `"ok"`, `"stall"` (the device stalled the request), `"refused"`
+(not let through, never sent), or `"error"` (`message`: libusb's reason).
+`data` (hex, `in` only) and `written` (`out` only) on `"ok"`.
+
+```json
+{"type":"usb_gone","reason":"the radio was handed to another job"}
+```
+The device this client had is gone: unplugged, taken for a job (SIGUSR1),
+or the watchdog (receiving, and no transfer completed for 3 s: "the radio
+stopped answering"). The client has no device after this. (The device is
+still in the `usb_list` after a `usb_gone`: it was not unplugged. A client
+must not take it back at once, see "The radio, shared".)
+
+Errors for `usb_open`: `busy` (the bridge has the radio for somebody else:
+the Listen page, another Mayhem Mobile, or the job SIGUSR1 handed it to, for
+15 s: "the radio was handed to another job"; the message says which),
+`nodevice` (no HackRF; or it would not open or be claimed, libusb's reason in
+the message: a job such as ADS-B may have it), `switching` (no HackRF, but a
+PortaPack in Mayhem mode: the bridge has asked it to switch to HackRF mode
+with `ubus call pirate.portapack hackrf`, run without a shell, at most once
+every 30 s; the `usb_list` that shows the HackRF says when it is back).
+
+### The radio, shared
+
+- One radio at a time, as in Part 1, and the pass-through counts: while it
+  has the HackRF, the state file says `hackrf`, a Part 1 `open` (of either
+  radio) is `busy` ("Mayhem Mobile has the HackRF"), and SIGUSR1 ends it
+  (`usb_gone`, device closed at once). After a SIGUSR1 the HackRF is the
+  job's for 15 s: a `usb_open` is `busy` ("the radio was handed to another
+  job"), and `usb_list` shows it `busy` (the job opens it 2 s after the
+  close, and a client that won it back in between would take it from the
+  job; the same loop after the watchdog dropped a client). A `usb_open` while Part 1 clients
+  stream either radio is `busy` ("the Listen page has the HackRF"/"... the
+  RTL-SDR"): who has the radio keeps it.
+- The SoapySDR device and the pass-through never hold the HackRF at once. A
+  `usb_open` while the SoapySDR device is only lingering (nobody streaming)
+  closes it first.
+- A freshly opened HackRF (not one kept open for a page that comes back) is
+  sent transceiver off and antenna power off before anything is handed to
+  a client, so that a crash, a kill or a wedge never leaves DC on the antenna
+  port.
+- The `ubus` that switches a PortaPack is started with `fork` and `execvp`,
+  with every descriptor from 3 up closed in the child (the sockets and
+  libusb's are not its), and reaped by the loop.
+- **Gentle on the radio**, as in Part 3: at least 2 s between closing the
+  HackRF (by either way) and opening it again, the `usb_open` answered once
+  it has opened. After `usb_close`, or the client leaving, the bridge turns
+  the transceiver off and the antenna power off (always, whatever the client
+  did), releases interface 0, and keeps the device open `--linger` seconds
+  for a page that comes back (a `usb_open` then reuses it at once).
+- libusb in the `poll()` loop: its file descriptors (`libusb_get_pollfds`,
+  and the added/removed notifiers) are polled with the sockets, and
+  `libusb_handle_events_timeout_completed` with a zero timeout runs when
+  they are ready. Control transfers are synchronous with a 1000 ms timeout;
+  bulk callbacks may run inside them and only queue frames. Each bulk
+  transfer is tagged with the stream it was made for: stopping the stream
+  cancels them and handles events for up to 1 s until they have come back;
+  one that has not is never reused, and is freed by its own callback when it
+  does come, without being counted into a later stream.
+- `--sim`: a simulated HackRF stands in for the pass-through too (no libusb,
+  no sysfs): `usb_list` always shows one (`"label":"HackRF One"`, serial
+  `"0000000000000000000000000000510a"`); its control requests answer as a
+  HackRF One would (board id 2, version `"sim"`, revision 0, part id and
+  serial as 24 bytes) and keep the frequency, rate and gains they set; in
+  receive it streams int8 IQ at the rate set (`SAMPLE_RATE_SET`: frequency
+  over divider), in 65536-byte frames, in real time, from the same simulated
+  band as Part 3's `--sim` (so tuning moves the stations).
+- `make USB=0` builds without libusb (the simulated HackRF only).
+
+## Part 6. The stand-in for WebUSB (`mayhem-usb.js`)
+
+`feed/utils/pirate-radio-ui/root/usr/share/pirate-mayhem/mayhem-usb.js`: a
+plain script (no module, no build step, no dependencies), which
+`pirate-mayhem` puts in every copy it saves and loads ahead of the app.
+
+- It sets `navigator.usb` (`Object.defineProperty`, configurable) to its own
+  object before any of the app's code runs, so `'usb' in navigator` holds in
+  any browser, with WebUSB or without, and the only radio the app can see is
+  the router's.
+- One socket, opened at the first call: `wss://<the page's host>:8074/` on
+  an https page, `ws://<the page's host>:8073/` on an http one. It sends
+  `usb_list` once open, and opens again 3 s after it drops (a device that was
+  open is gone: `disconnect`).
+- `navigator.usb.getDevices()`: the router's HackRF if the latest `usb_list`
+  has one (it waits up to 3 s for the first list), else `[]`.
+  `requestDevice({ filters })` (the app calls it from a tap on CONNECT): the
+  same, if it matches a filter. With no HackRF in the list it sends
+  `usb_switch` (the only thing that does: `getDevices()` and opening the page
+  never take a PortaPack out of Mayhem mode), and rejects with a
+  `DOMException` `NotFoundError` saying why: "the router's PortaPack is
+  switching to HackRF mode, it connects by itself in a few seconds" (the
+  bridge said `switching` or `wait`; the list that shows the HackRF then
+  fires `connect`, and the app connects), or "there is no HackRF plugged
+  into the router". When the socket could not be opened at all (the
+  certificate is not accepted, the port is closed), `getDevices()` says so in
+  the console and `requestDevice()` rejects with a `NetworkError` saying the
+  router's radio service at that address could not be reached.
+- Events: `connect` when a list gains the HackRF, `disconnect` when one loses
+  it, or when the open device gets `usb_gone` or the socket drops. After a
+  `usb_gone` (the device is still in the lists: it was handed to a job, or it
+  stopped answering) `connect` fires again only once a list has lost the
+  device and a later one shows it, so that the app, which connects on every
+  `connect` event, does not take the radio back from the job it was handed
+  to. `addEventListener`, `removeEventListener`, `onconnect`, `ondisconnect`.
+  The same `USBDevice` object for the same serial, for the life of the page
+  (the app compares them).
+- The device: `vendorId`, `productId`, `productName`, `manufacturerName`,
+  `serialNumber` (from the list, then from `usb_open`), the version fields,
+  `opened`, and one configuration (value 1) of one interface (0) whose
+  alternate has bulk endpoint 1 in and 2 out, packet size 512.
+  - `open()`: `usb_open`; rejects with the bridge's message on `error`.
+    `close()`: `usb_close`.
+  - `selectConfiguration`, `claimInterface`, `releaseInterface`,
+    `selectAlternateInterface`, `clearHalt`, `forget`: succeed, doing nothing
+    the bridge needs. `reset()`: rejects (`NotSupportedError`).
+  - `controlTransferIn(setup, length)` / `controlTransferOut(setup, data)`:
+    `requestType` `vendor`, `recipient` `device` only (anything else rejects,
+    `NotSupportedError`); sent as `ctrl`. `"ok"` gives `{status: "ok",
+    data}` / `{status: "ok", bytesWritten}`; `"stall"` and `"refused"` give
+    `{status: "stall"}` (a refusal is also written to the console);
+    `"error"` rejects (`NetworkError`). A request the bridge has not
+    answered in 5 s rejects too (`NetworkError`), so that a hung bridge
+    cannot wedge the app's driver.
+  - `transferIn(1, length)`: the next bytes of the stream, at most `length`
+    (a frame longer than that is handed out over more than one call), as
+    `{status: "ok", data: DataView}`. Reads wait for frames; frames wait for
+    reads, up to 8 MB, past which the oldest go (as a radio's own buffer
+    would overflow).
+  - `transferOut`, the isochronous transfers: reject (`NotSupportedError`,
+    "the router's radio receives only here").
+  - When the device goes (`usb_gone`, the socket dropping, `close()`), every
+    read waiting rejects (`NetworkError`), as WebUSB does for a device pulled
+    out.
+
+### In the copy
+
+Each time `pirate-mayhem` saves a new copy, after its files are downloaded:
+the stand-in is copied in as `mayhem-usb.js`;
+`<script src="./mayhem-usb.js"></script>` is put in `index.html` just after
+`<head>` (an `index.html` without `<head>`, or with a `<head>` that already
+has it, is handled: the first fails the update, the second is left as it
+is); and `./mayhem-usb.js` is added to the copy's `precache.json` file list,
+so the app's service worker keeps it with the rest. The md5 list kept on the
+flash is of the files as they are after this. A newer stand-in, brought by a
+package or firmware update, is put in the copy there is by the next start or
+check of `pirate-mayhem`, without downloading the site again.
+
 ## Tests
 
 - `node tests/sdr/run.js`: the engine. The signal processing against signals
@@ -373,3 +658,7 @@ half read between two calls. It does not yet.)
   under QEMU): the bridge as built for the router answers a handshake; the
   `websdr` job, its place among the others, and the radio taken back from a
   listening page.
+- `sh tests/websdr/run.sh` also runs the pass-through (Part 5) against the
+  simulated HackRF, over `ws://` and `wss://` (`test_usb.py`), and the
+  stand-in (Part 6) against it (`tests/sdr/usb.test.js`: the bring-up the
+  app's HackRF driver does, then samples at the rate asked for).

@@ -1,6 +1,8 @@
 #!/bin/sh
 # Builds pirate-websdr for this machine with its simulated radio only (no
-# SoapySDR needed) and runs the protocol tests against it:
+# SoapySDR needed) and runs the protocol tests against it (test_bridge.py), and
+# the TLS port and the USB pass-through for Mayhem Mobile against its simulated
+# HackRF (test_usb.py; needs openssl's headers and command for the TLS part):
 #
 #   sh tests/websdr/run.sh [--only <part of a test's name>]
 #
@@ -30,7 +32,19 @@ mkdir "$build/plain" "$build/san"
 cp "$src"/*.c "$src"/*.h "$src"/Makefile "$build/plain/"
 cp "$src"/*.c "$src"/*.h "$src"/Makefile "$build/san/"
 
-make -s -C "$build/plain" SOAPY=0 CC="$cc" CFLAGS="-O2 -g"
+# TLS (OpenSSL) is built in where its headers are, and then tested as well;
+# the USB pass-through is tested here through its simulated HackRF, so these
+# builds are USB=0 (no libusb); one more build below has the libusb code in.
+tls=0
+if printf '#include <openssl/ssl.h>\n' | $cc -E -x c - > /dev/null 2>&1; then
+	tls=1
+fi
+usb=0
+if printf '#include <libusb-1.0/libusb.h>\n' | $cc -E -x c - > /dev/null 2>&1; then
+	usb=1
+fi
+
+make -s -C "$build/plain" SOAPY=0 TLS="$tls" USB=0 CC="$cc" CFLAGS="-O2 -g"
 
 san=-fsanitize=address,undefined
 strict=-fno-sanitize-recover=undefined
@@ -41,6 +55,31 @@ if [ "${SANITIZE:-1}" != 0 ] &&
 fi
 
 python3 "$here/test_bridge.py" --bin "$build/plain/pirate-websdr" "$@"
+
+# Mayhem Mobile's way in (Part 5): the USB pass-through against the simulated
+# HackRF, over ws:// and, with TLS built, wss:// (a throwaway certificate).
+if [ "$tls" = 1 ]; then
+	python3 "$here/test_usb.py" --bin "$build/plain/pirate-websdr" --tls "$@"
+else
+	echo "# no OpenSSL headers here: the TLS port is not built or tested"
+	python3 "$here/test_usb.py" --bin "$build/plain/pirate-websdr" "$@"
+fi
+
+# The libusb backend, compiled in (and linked) at least once: its tests need a
+# HackRF, which only the sysfs part below has a stand-in for. And the builds
+# without TLS and without libusb, which have stubs where those would be.
+if [ "$usb" = 1 ]; then
+	mkdir "$build/usb"
+	cp "$src"/*.c "$src"/*.h "$src"/Makefile "$build/usb/"
+	make -s -C "$build/usb" SOAPY=0 TLS="$tls" USB=1 CC="$cc" CFLAGS="-O2 -g"
+	echo "ok - websdr: built with libusb (USB=1)"
+else
+	echo "ok - websdr: built with libusb (USB=1) # SKIP (no libusb headers here)"
+fi
+mkdir "$build/bare"
+cp "$src"/*.c "$src"/*.h "$src"/Makefile "$build/bare/"
+make -s -C "$build/bare" SOAPY=0 TLS=0 USB=0 CC="$cc" CFLAGS="-O2 -g"
+echo "ok - websdr: built without TLS and libusb (TLS=0 USB=0)"
 
 # The other half against it: the receiver's engine (the browser's side,
 # tests/sdr/), as the Listen page runs it, with this bridge for a radio: its
@@ -56,16 +95,33 @@ fi
 if printf '#include <SoapySDR/Device.h>\n' | $cc -E -x c - > /dev/null 2>&1; then
 	mkdir "$build/radio"
 	cp "$src"/*.c "$src"/*.h "$here/fake_soapy.c" "$build/radio/"
+	# With libusb here the real USB side is in this build too (without a
+	# device to open, but with the sysfs listing and the PortaPack switch).
+	usbdefs=
+	usblibs=
+	if [ "$usb" = 1 ]; then
+		usbdefs=-DWITH_USB
+		usblibs=-lusb-1.0
+	fi
 	# shellcheck disable=SC2086
-	(cd "$build/radio" && $cc -std=c99 -Wall -Wextra -O1 -g -fno-omit-frame-pointer $sanitized -DWITH_SOAPY \
-		-o pirate-websdr main.c ws.c json.c source_sim.c source_soapy.c fake_soapy.c -lm)
+	(cd "$build/radio" && $cc -std=c99 -Wall -Wextra -O1 -g -fno-omit-frame-pointer $sanitized -DWITH_SOAPY $usbdefs \
+		-o pirate-websdr main.c ws.c json.c source_sim.c source_soapy.c usbpt.c fake_soapy.c $usblibs -lm)
 	python3 "$here/test_radio.py" --bin "$build/radio/pirate-websdr" "$@"
+	if [ "$usb" = 1 ]; then
+		python3 "$here/test_usb.py" --bin "$build/plain/pirate-websdr" --real-bin "$build/radio/pirate-websdr" \
+			--only "the real device" "$@"
+	fi
 else
 	echo "ok - websdr radio: the real radios' source, with a stand-in for SoapySDR # SKIP (no SoapySDR headers here)"
 fi
 
 if [ -n "$sanitized" ]; then
 	echo "# again, with the address and undefined-behaviour sanitizers"
-	make -s -C "$build/san" SOAPY=0 CC="$cc" CFLAGS="-O1 -g -fno-omit-frame-pointer $san $strict" LDFLAGS="$san"
+	make -s -C "$build/san" SOAPY=0 TLS="$tls" USB=0 CC="$cc" CFLAGS="-O1 -g -fno-omit-frame-pointer $san $strict" LDFLAGS="$san"
 	python3 "$here/test_bridge.py" --bin "$build/san/pirate-websdr" "$@"
+	if [ "$tls" = 1 ]; then
+		python3 "$here/test_usb.py" --bin "$build/san/pirate-websdr" --tls "$@"
+	else
+		python3 "$here/test_usb.py" --bin "$build/san/pirate-websdr" "$@"
+	fi
 fi

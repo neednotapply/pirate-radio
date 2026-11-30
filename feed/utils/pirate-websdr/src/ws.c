@@ -252,6 +252,15 @@ int ws_host_is_name(const char *host, size_t hlen, const char *name)
 	return 0;
 }
 
+int ws_host_is(const char *host, size_t hlen, const char *name)
+{
+	const char *h;
+	size_t n, nlen = strlen(name);
+
+	host_part(host, hlen, &h, &n);
+	return nlen > 0 && n == nlen && strncasecmp(h, name, n) == 0;
+}
+
 /* ---------- frames ---------- */
 
 size_t ws_write_header(unsigned char *out, int opcode, size_t len)

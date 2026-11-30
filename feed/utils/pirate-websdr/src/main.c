@@ -9,6 +9,11 @@
  * One process, one thread, poll(). Sockets never block; a client too slow
  * for the stream loses frames, it never holds up the others or the radio.
  *
+ * Besides that stream (Part 1 and 3), a client of the TLS port or the plain
+ * one may take the HackRF's USB for itself, for Mayhem Mobile (Part 5): the
+ * device side of that is usbpt.c, who may have it and what is said about it
+ * is here.
+ *
  * This is free software, licensed under the MIT license.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -29,10 +34,13 @@
 #include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 
 #include "clock.h"
 #include "json.h"
 #include "source.h"
+#include "tls.h"
+#include "usbpt.h"
 #include "ws.h"
 
 #define VERSION "0.1.1"
@@ -52,6 +60,7 @@
 #define MSG_MAX 1280			/* a text message to a client, at most */
 #define MSG_QUEUE 12
 
+#define TLS_MS 10000			/* to finish the TLS handshake */
 #define HANDSHAKE_MS 5000		/* to send the request */
 #define CLOSING_MS 1000			/* to hang up after being told to */
 #define STALL_MS 10000			/* a socket that takes nothing for this long is dead */
@@ -61,10 +70,16 @@
 #define RESTART_GAP_MS 500		/* between stopping its stream and starting it */
 #define READ_MS 20			/* the longest wait for samples: the loop's beat */
 #define IDLE_MS 250			/* the same, when nothing streams */
+#define USB_LIST_MS 2000		/* how often the HackRFs on the bus are looked for */
+#define SWITCH_GAP_MS 30000		/* between two asks of a PortaPack to leave Mayhem mode */
+#define HANDED_MS 15000			/* after SIGUSR1 the HackRF is a job's: no usb_open for this long */
+#define USB_PUMP_MAX 8			/* bulk transfers sent in one turn of the loop, at most */
 
 /* ---------- options ---------- */
 
 static int opt_port = DEFAULT_PORT;
+static int opt_tls_port;		/* 0: no TLS listener */
+static const char *opt_cert_dir;
 static const char *opt_bind;
 static const char *opt_state_file;
 static int opt_sim;
@@ -90,11 +105,16 @@ struct bufs {
 	struct msg q[MSG_QUEUE];	/* text (and control) messages waiting, in order */
 };
 
-enum { ST_FREE, ST_HTTP, ST_OPEN, ST_CLOSING };
+enum { ST_FREE, ST_TLS, ST_HTTP, ST_OPEN, ST_CLOSING };
 
 struct client {
 	int state;
 	int fd;
+	struct tls_conn *tls;		/* a client of the TLS port: its connection */
+	int hs_out;			/* the handshake waits for the socket to take something */
+	int wr_want, rd_want;		/* what the last write / read that had to wait waits for */
+	int tls_bad;			/* the TLS connection broke: no goodbye to send */
+	int usb_list;			/* gets usb_list messages */
 	int ws;				/* got as far as a WebSocket */
 	char addr[INET6_ADDRSTRLEN];
 	long long t_state;		/* when it came into this state */
@@ -139,9 +159,30 @@ static struct {
 static int8_t framebuf[2 * FRAME_SAMPLES_MAX];
 static long long last_status;
 
+/* The USB pass-through (Part 5): who has the HackRF's USB, and how it goes.
+   The device itself, open or kept open, is usbpt's (usbpt_is_open()). */
+static struct {
+	int owner;			/* the slot of the client that has it (-1: none) */
+	int pending;			/* the slot whose usb_open waits for the 2 s gap (-1: none) */
+	long long pending_due;		/* when it may open */
+	int streaming;			/* bulk IN is read and sent */
+	uint32_t seq;			/* the next frame's number */
+	long long idle_since;		/* open, and nobody has it, since (0: never mind) */
+	long long last_data;		/* a transfer last completed */
+	long long list_at;		/* the bus was last looked at */
+	struct usb_scan scan;		/* what it showed */
+	char last_list[MSG_MAX];	/* the usb_list message the subscribers have */
+	long long switch_at;		/* a PortaPack was last asked to switch (0: never) */
+	long long handed_at;		/* SIGUSR1 last handed the radio to a job (0: never) */
+	long long handed_ms;		/* for how long that holds (HANDED_MS; the tests shorten it) */
+	pid_t switch_pid;		/* that ubus, until it is reaped */
+} usbs;					/* owner and pending are set to -1 in main() */
+
 static void client_pump(struct client *c);
 static void client_drop(struct client *c, const char *why);
 static void device_close(const char *why);
+static void usb_client_gone(struct client *c);
+static void usb_device_close(const char *why);
 
 /* ---------- log: stderr, which procd sends to the system log ---------- */
 
@@ -436,9 +477,9 @@ static void status_all(void)
 
 /* The kernel's buffer for a client that gets the stream: about 150 ms of
    it. What does not fit there is not sent (see send_frame). */
-static void size_sndbuf(const struct client *c)
+static void size_sndbuf_rate(const struct client *c, double rate)
 {
-	long long want = (long long)dev.info.rate * 2 * 150 / 1000;
+	long long want = (long long)rate * 2 * 150 / 1000;
 	int v;
 
 	if (want < 262144)
@@ -447,6 +488,49 @@ static void size_sndbuf(const struct client *c)
 		want = 2097152;
 	v = (int)want;
 	setsockopt(c->fd, SOL_SOCKET, SO_SNDBUF, &v, sizeof(v));
+}
+
+static void size_sndbuf(const struct client *c)
+{
+	size_sndbuf_rate(c, dev.info.rate);
+}
+
+/* The socket, plain or through TLS, as send() and recv() have it: bytes, 0
+   for the end of the stream (recv), or -1 with errno (EAGAIN: wait for
+   poll()). A TLS write that had to wait is retried by client_pump with the
+   same bytes. */
+static ssize_t cio_send(struct client *c, const void *p, size_t n)
+{
+	if (c->tls) {
+		ssize_t r = tls_write(c->tls, p, n, &c->wr_want);
+
+		if (r < 0 && errno != EAGAIN)
+			c->tls_bad = 1;
+		return r;
+	}
+	return send(c->fd, p, n, MSG_NOSIGNAL);
+}
+
+static ssize_t cio_recv(struct client *c, void *p, size_t n)
+{
+	if (c->tls) {
+		ssize_t r = tls_read(c->tls, p, n, &c->rd_want);
+
+		if (r < 0 && errno != EAGAIN)
+			c->tls_bad = 1;
+		return r;
+	}
+	return recv(c->fd, p, n, 0);
+}
+
+/* What poll() is to wait for on a client's socket. */
+static short client_events(const struct client *c)
+{
+	if (c->state == ST_TLS)
+		return c->hs_out ? POLLOUT : POLLIN;
+	/* a TLS write that waits to read needs no POLLOUT (it would never wait) */
+	return (short)(POLLIN | (((c->txlen > 0 && c->wr_want != TLS_WANT_READ) ||
+				  c->rd_want == TLS_WANT_WRITE) ? POLLOUT : 0));
 }
 
 /* Sends what is waiting for a client, as far as its socket takes it. */
@@ -471,7 +555,7 @@ static void client_pump(struct client *c)
 				c->tail_status = 0;
 			c->t_progress = mono_ms();
 		}
-		n = send(c->fd, c->b->tx + c->txoff, c->txlen - c->txoff, MSG_NOSIGNAL);
+		n = cio_send(c, c->b->tx + c->txoff, c->txlen - c->txoff);
 		if (n > 0) {
 			c->txoff += (size_t)n;
 			c->t_progress = mono_ms();
@@ -489,6 +573,8 @@ static void client_pump(struct client *c)
 	if (c->state != ST_FREE && c->state != ST_CLOSING && c->close_after &&
 	    c->txlen == 0 && c->qcount == 0) {
 		/* all said: our side is done, the other end hangs up (or is hung up on) */
+		if (c->tls && !c->tls_bad)
+			tls_shutdown(c->tls);
 		shutdown(c->fd, SHUT_WR);
 		c->state = ST_CLOSING;
 		c->t_state = mono_ms();
@@ -522,6 +608,12 @@ static void client_drop(struct client *c, const char *why)
 		return;
 	if (c->ws || opt_verbose)
 		logmsg("%s: gone (%s)", c->addr, why);
+	if (c->tls) {
+		if (!c->tls_bad && (c->state == ST_OPEN || c->state == ST_CLOSING))
+			tls_shutdown(c->tls);		/* a goodbye, if the socket takes it */
+		tls_free(c->tls);
+		c->tls = NULL;
+	}
 	close(c->fd);
 	free(c->b);
 	c->b = NULL;
@@ -531,6 +623,7 @@ static void client_drop(struct client *c, const char *why)
 	c->txlen = c->txoff = 0;
 	c->qcount = 0;
 	stream_leave(c);
+	usb_client_gone(c);
 }
 
 /* Everybody off the stream, each told why. */
@@ -606,7 +699,7 @@ static int device_open(const char *radio, double freq, double rate, char *err)
 		logmsg("%s: %s", radio, err);
 		return -1;
 	}
-	snprintf(dev.radio, sizeof(dev.radio), "%s", radio);
+	snprintf(dev.radio, sizeof(dev.radio), "%.7s", radio);
 	dev.info = *dev.ops->info(dev.h);
 	dev.active = 0;
 	dev.frame = frame_samples(dev.info.rate);
@@ -733,6 +826,15 @@ static void cmd_open(struct client *c, const struct json_obj *o)
 		}
 		rate = frate->num;
 	}
+	/* the HackRF's USB is somebody's (Mayhem Mobile), or was and is kept open
+	   for a while: it is let go, and the gap before it is opened again is the
+	   same 2 s as ever */
+	if (usbs.owner >= 0 || usbs.pending >= 0) {
+		send_error(c, "busy", "Mayhem Mobile has the HackRF");
+		return;
+	}
+	if (usbpt_is_open())
+		usb_device_close("the Listen page asks for a radio");
 	others = n_streaming - (c->streaming ? 1 : 0);
 
 	if (dev.h && strcmp(dev.radio, radio->str) != 0) {
@@ -898,6 +1000,646 @@ static void cmd_ping(struct client *c, const struct json_obj *o)
 	send_json(c, &b, 0);
 }
 
+/* ---------- the USB pass-through (Part 5) ---------- */
+
+static int slot_of(const struct client *c)
+{
+	return (int)(c - clients);
+}
+
+static void sb_hex(struct sbuf *b, const unsigned char *p, int n)
+{
+	static const char digits[] = "0123456789abcdef";
+	char tmp[3];
+	int i;
+
+	tmp[2] = '\0';
+	for (i = 0; i < n; i++) {
+		tmp[0] = digits[p[i] >> 4];
+		tmp[1] = digits[p[i] & 15];
+		sb_puts(b, tmp);
+	}
+}
+
+static int hex_digit(char ch)
+{
+	if (ch >= '0' && ch <= '9')
+		return ch - '0';
+	if (ch >= 'a' && ch <= 'f')
+		return ch - 'a' + 10;
+	if (ch >= 'A' && ch <= 'F')
+		return ch - 'A' + 10;
+	return -1;
+}
+
+/* A whole number 0..65535, as a request's value, index or request number. */
+static int json_u16(const struct json_field *f, int *out)
+{
+	if (!f || f->type != JSON_NUMBER || f->num < 0 || f->num > 65535 || f->num != (double)(int)f->num)
+		return -1;
+	*out = (int)f->num;
+	return 0;
+}
+
+static void send_usb_gone(struct client *c, const char *reason)
+{
+	char buf[MSG_MAX];
+	struct sbuf b;
+
+	sb_init(&b, buf, sizeof(buf));
+	sb_puts(&b, "{\"type\":\"usb_gone\",\"reason\":");
+	sb_str(&b, reason);
+	sb_puts(&b, "}");
+	send_json(c, &b, 0);
+}
+
+/* The list as the subscribers have it: the HackRFs the latest look at the bus
+   found, each busy when the bridge has the radio for anybody (the Listen page
+   on either radio, or Mayhem Mobile). */
+static int usb_handed(void)
+{
+	return usbs.handed_at && mono_ms() - usbs.handed_at < usbs.handed_ms;
+}
+
+static void usb_list_build(struct sbuf *b)
+{
+	int busy = usbs.owner >= 0 || usbs.pending >= 0 || n_streaming > 0 || usb_handed();
+	int i;
+
+	sb_puts(b, "{\"type\":\"usb_list\",\"devices\":[");
+	for (i = 0; i < usbs.scan.n; i++) {
+		if (i)
+			sb_puts(b, ",");
+		sb_puts(b, "{\"radio\":\"hackrf\",\"label\":");
+		sb_str(b, usbs.scan.dev[i].label);
+		sb_puts(b, ",\"serial\":");
+		sb_str(b, usbs.scan.dev[i].serial);
+		sb_puts(b, ",\"busy\":");
+		sb_puts(b, busy ? "true" : "false");
+		sb_puts(b, "}");
+	}
+	sb_puts(b, "],\"portapack_mayhem\":");
+	sb_puts(b, usbs.scan.portapack_mayhem ? "true" : "false");
+	sb_puts(b, "}");
+}
+
+/* Sends the list to the clients that asked for it, when it is not the one
+   they have; <only> gets it whatever (it has just asked). rescan: look at the
+   bus first. */
+static void usb_list_send(int rescan, struct client *only)
+{
+	char buf[MSG_MAX];
+	struct sbuf b;
+	int i, changed;
+
+	if (rescan) {
+		usbpt_scan(&usbs.scan);
+		usbs.list_at = mono_ms();
+	}
+	sb_init(&b, buf, sizeof(buf));
+	usb_list_build(&b);
+	if (b.bad) {
+		logmsg("the usb_list message did not fit, and was not sent");
+		return;
+	}
+	changed = strcmp(buf, usbs.last_list) != 0;
+	if (changed)
+		snprintf(usbs.last_list, sizeof(usbs.last_list), "%s", buf);
+	if (only)
+		send_json(only, &b, 0);
+	if (!changed)
+		return;
+	for (i = 0; i < n_slots; i++) {
+		struct client *c = &clients[i];
+
+		if (c != only && c->state == ST_OPEN && c->usb_list)
+			send_json(c, &b, 0);
+	}
+}
+
+/* Lets go of the HackRF itself. Never while somebody has it: usb_drop or
+   usb_release_owner come first. */
+static void usb_device_close(const char *why)
+{
+	if (!usbpt_is_open())
+		return;
+	usbs.streaming = 0;
+	usbpt_close();			/* off, antenna off, interface released, closed */
+	dev.closed_at = mono_ms();	/* the 2 s before any device is opened start here */
+	usbs.idle_since = 0;
+	state_clear();
+	logmsg("hackrf: closed (%s)", why);
+	usb_list_send(0, NULL);
+}
+
+/* The device is gone (unplugged, wanted elsewhere, stopped answering): the
+   client that had it is told, one waiting for it is turned away, and it is
+   closed at once. */
+static void usb_drop(const char *reason)
+{
+	int owner = usbs.owner, pending = usbs.pending;
+
+	usbs.owner = usbs.pending = -1;
+	usbs.streaming = 0;
+	if (owner >= 0 && clients[owner].state == ST_OPEN)
+		send_usb_gone(&clients[owner], reason);
+	if (pending >= 0 && clients[pending].state == ST_OPEN)
+		send_error(&clients[pending], "nodevice", reason);
+	logmsg("hackrf: %s", reason);
+	usb_device_close(reason);
+	usb_list_send(0, NULL);
+}
+
+/* The client that had the device lets go (usb_close, or it left): the device
+   is left with the transceiver and antenna power off and kept open for
+   --linger seconds, for a page that comes back. */
+static void usb_release_owner(const char *why)
+{
+	if (usbs.owner < 0)
+		return;
+	usbs.owner = -1;
+	usbs.streaming = 0;
+	usbpt_release();
+	usbs.idle_since = mono_ms();
+	logmsg("hackrf: let go (%s), kept open", why);
+	usb_list_send(0, NULL);
+}
+
+static void usb_client_gone(struct client *c)
+{
+	int me = slot_of(c);
+
+	c->usb_list = 0;
+	if (usbs.pending == me)
+		usbs.pending = -1;
+	if (usbs.owner == me)
+		usb_release_owner("the client left");
+}
+
+/* Closes every descriptor from <lo> up (in the child, before exec: the sockets
+   and libusb's must not be inherited). */
+static void close_fds_from(int lo)
+{
+	long max = sysconf(_SC_OPEN_MAX);
+	int fd;
+
+	if (max < 0 || max > 65536)
+		max = 65536;
+	for (fd = lo; fd < max; fd++)
+		close(fd);
+}
+
+/* A PortaPack in Mayhem mode is asked to become a HackRF: `ubus call
+   pirate.portapack hackrf`, without a shell and with nothing of ours open,
+   and not again for 30 s. 1: asked; 0: it was asked a moment ago (or that
+   ubus is still running); -1: it could not be run. */
+static int portapack_switch(void)
+{
+	static char a0[] = "ubus", a1[] = "call", a2[] = "pirate.portapack", a3[] = "hackrf";
+	char *argv[] = { a0, a1, a2, a3, NULL };
+	long long now = mono_ms();
+	pid_t pid;
+
+	if (usbs.switch_pid > 0 && waitpid(usbs.switch_pid, NULL, WNOHANG) != 0)
+		usbs.switch_pid = 0;
+	if (usbs.switch_pid > 0 || (usbs.switch_at && now - usbs.switch_at < SWITCH_GAP_MS))
+		return 0;			/* asked a moment ago: it is on its way */
+	usbs.switch_at = now;
+	pid = fork();
+	if (pid < 0) {
+		logmsg("hackrf: cannot run ubus: %s", strerror(errno));
+		return -1;
+	}
+	if (pid == 0) {
+		int nul = open("/dev/null", O_RDWR);
+
+		signal(SIGPIPE, SIG_DFL);
+		if (nul >= 0) {
+			dup2(nul, 0);
+			dup2(nul, 1);
+			dup2(nul, 2);
+		}
+		close_fds_from(3);
+		execvp("ubus", argv);
+		_exit(127);
+	}
+	usbs.switch_pid = pid;		/* reaped by usb_timers */
+	logmsg("hackrf: a PortaPack in Mayhem mode is asked to switch to HackRF mode");
+	return 1;
+}
+
+/* What the device is, said to the client that has it. */
+static void usb_send_open(struct client *c, const struct usb_devinfo *dip)
+{
+	const struct usb_devinfo di = *dip;
+	char buf[MSG_MAX];
+	struct sbuf b;
+
+	sb_init(&b, buf, sizeof(buf));
+	sb_puts(&b, "{\"type\":\"usb_open\",\"vendorId\":");
+	sb_int(&b, (unsigned long)di.vendor);
+	sb_puts(&b, ",\"productId\":");
+	sb_int(&b, (unsigned long)di.product);
+	sb_puts(&b, ",\"productName\":");
+	sb_str(&b, di.product_name);
+	sb_puts(&b, ",\"manufacturerName\":");
+	sb_str(&b, di.manufacturer);
+	sb_puts(&b, ",\"serialNumber\":");
+	sb_str(&b, di.serial);
+	sb_puts(&b, ",\"deviceVersion\":");
+	sb_str(&b, di.version);
+	sb_puts(&b, ",\"usbVersion\":");
+	sb_str(&b, di.usbver);
+	sb_puts(&b, "}");
+	send_json(c, &b, 0);
+}
+
+/* The device is opened for c: answered with what it is. */
+static void usb_finish_open(struct client *c)
+{
+	struct usb_devinfo di;
+	char err[USB_ERR_LEN], text[USB_ERR_LEN + 32];
+
+	if (usbpt_open(&di, err) != 0) {
+		dev.closed_at = mono_ms();	/* it may have been open for a moment */
+		logmsg("hackrf: %s", err);
+		snprintf(text, sizeof(text), "the HackRF: %s", err);
+		send_error(c, "nodevice", text);
+		return;
+	}
+	usbs.owner = slot_of(c);
+	usbs.streaming = 0;
+	usbs.idle_since = 0;
+	state_write("hackrf");
+	size_sndbuf_rate(c, 2e6);
+	usb_send_open(c, &di);
+	logmsg("hackrf: %s has it (%s)", c->addr, di.serial);
+	usb_list_send(0, NULL);
+}
+
+static void cmd_usb_list(struct client *c)
+{
+	c->usb_list = 1;
+	usb_list_send(1, c);
+}
+
+static void cmd_usb_open(struct client *c, const struct json_obj *o)
+{
+	const struct json_field *radio = json_get(o, "radio");
+	char text[96];
+	long long due;
+	int me = slot_of(c);
+
+	if (!radio || radio->type != JSON_STRING || strcmp(radio->str, "hackrf") != 0) {
+		send_error(c, "badrequest", "usb_open: radio is \"hackrf\"");
+		return;
+	}
+	if (usbs.owner == me) {
+		struct usb_devinfo di;
+
+		/* it is this client's already: the same answer again, and nothing changes
+		   (a stream that runs goes on running) */
+		if (usbpt_info(&di) == 0)
+			usb_send_open(c, &di);
+		else
+			send_error(c, "nodevice", "the HackRF is not open");
+		return;
+	}
+	if (usb_handed()) {
+		send_error(c, "busy", "the radio was handed to another job");
+		return;
+	}
+	if (usbs.owner >= 0) {
+		send_error(c, "busy", "another Mayhem Mobile has the HackRF");
+		return;
+	}
+	if (usbs.pending >= 0) {
+		send_error(c, "busy", "the HackRF is being opened for somebody else");
+		return;
+	}
+	if (n_streaming > 0) {
+		snprintf(text, sizeof(text), "the Listen page has the %s", radio_name(dev.radio));
+		send_error(c, "busy", text);
+		return;
+	}
+
+	usbpt_scan(&usbs.scan);
+	usbs.list_at = mono_ms();
+	if (usbpt_is_open() && usbs.scan.n == 0)
+		usb_device_close("it was unplugged");	/* a kept-open handle to a device that went */
+	if (usbpt_is_open()) {
+		usb_finish_open(c);		/* kept open for a page that comes back: at once */
+		return;
+	}
+	if (usbs.scan.n == 0) {
+		if (usbs.scan.portapack_mayhem) {
+			(void)portapack_switch();
+			send_error(c, "switching", "a PortaPack in Mayhem mode is plugged in: it is being "
+				"switched to HackRF mode; the list shows the HackRF when it is back");
+		} else {
+			send_error(c, "nodevice", "no HackRF is plugged into the router");
+		}
+		return;
+	}
+	if (dev.h)
+		device_close("Mayhem Mobile takes the HackRF");	/* only kept open: nobody listens */
+
+	/* at least 2 s since any device was closed; the answer is given when it opens */
+	due = dev.closed_at ? dev.closed_at + REOPEN_GAP_MS : 0;
+	if (due <= mono_ms()) {
+		usb_finish_open(c);
+	} else {
+		usbs.pending = me;
+		usbs.pending_due = due;
+	}
+}
+
+/* usb_switch: the page's CONNECT was tapped with no HackRF in the list. A
+   PortaPack in Mayhem mode, with no HackRF plugged in, is asked to switch. */
+static void cmd_usb_switch(struct client *c)
+{
+	const char *state = "none";
+
+	usbpt_scan(&usbs.scan);
+	usbs.list_at = mono_ms();
+	if (usbs.scan.n == 0 && usbs.scan.portapack_mayhem) {
+		int r = portapack_switch();
+
+		if (r < 0) {
+			send_error(c, "nodevice", "the PortaPack could not be asked to switch");
+			return;
+		}
+		state = r ? "switching" : "wait";
+	}
+	{
+		char buf[96];
+		struct sbuf b;
+
+		sb_init(&b, buf, sizeof(buf));
+		sb_puts(&b, "{\"type\":\"usb_switch\",\"state\":\"");
+		sb_puts(&b, state);
+		sb_puts(&b, "\"}");
+		send_json(c, &b, 0);
+	}
+}
+
+static void cmd_usb_close(struct client *c)
+{
+	int me = slot_of(c);
+
+	if (usbs.pending == me)
+		usbs.pending = -1;
+	else if (usbs.owner == me)
+		usb_release_owner("closed, as asked");
+	/* else: it has nothing to let go of */
+}
+
+static void cmd_ctrl(struct client *c, const struct json_obj *o)
+{
+	const struct json_field *fid = json_get(o, "id"), *fdir = json_get(o, "dir");
+	const struct json_field *flen = json_get(o, "length"), *fdata = json_get(o, "data");
+	unsigned char buf[USB_CTRL_IN_MAX];
+	char err[USB_ERR_LEN] = "", out[MSG_MAX];
+	struct sbuf b;
+	int in, request, value, windex, len = 0, got = 0, rc, me = slot_of(c);
+
+	if (usbs.owner != me || !usbpt_is_open()) {
+		send_error(c, "badrequest", "ctrl: open the HackRF first (usb_open)");
+		return;
+	}
+	if (!fid || fid->type != JSON_NUMBER) {
+		send_error(c, "badrequest", "ctrl: id is the client's own number for the request");
+		return;
+	}
+	if (!fdir || fdir->type != JSON_STRING || (strcmp(fdir->str, "in") != 0 && strcmp(fdir->str, "out") != 0)) {
+		send_error(c, "badrequest", "ctrl: dir is \"in\" or \"out\"");
+		return;
+	}
+	in = strcmp(fdir->str, "in") == 0;
+	if (json_u16(json_get(o, "request"), &request) != 0 || json_u16(json_get(o, "value"), &value) != 0 ||
+	    json_u16(json_get(o, "index"), &windex) != 0) {
+		send_error(c, "badrequest", "ctrl: request, value and index are numbers from 0 to 65535");
+		return;
+	}
+	if (in) {
+		if (flen && (flen->type != JSON_NUMBER || flen->num < 0 || flen->num > USB_CTRL_IN_MAX ||
+			     flen->num != (double)(int)flen->num)) {
+			send_error(c, "badrequest", "ctrl: length is 0 to 256");
+			return;
+		}
+		len = flen ? (int)flen->num : 0;
+	} else if (fdata) {
+		size_t hl = fdata->type == JSON_STRING ? strlen(fdata->str) : 0;
+		size_t i;
+
+		if (fdata->type != JSON_STRING || hl % 2 != 0 || hl > 2 * USB_CTRL_OUT_MAX) {
+			send_error(c, "badrequest", "ctrl: data is hex, 64 bytes at most");
+			return;
+		}
+		for (i = 0; i < hl; i += 2) {
+			int hi = hex_digit(fdata->str[i]), lo = hex_digit(fdata->str[i + 1]);
+
+			if (hi < 0 || lo < 0) {
+				send_error(c, "badrequest", "ctrl: data is hex, 64 bytes at most");
+				return;
+			}
+			buf[i / 2] = (unsigned char)(hi * 16 + lo);
+		}
+		len = (int)(hl / 2);
+	}
+
+	sb_init(&b, out, sizeof(out));
+	sb_puts(&b, "{\"type\":\"ctrl\",\"id\":");
+	sb_num(&b, fid->num);
+	if (!usbpt_allowed(in, request, value, len)) {
+		/* never sent to the device */
+		sb_puts(&b, ",\"status\":\"refused\",\"message\":\"not let through: transmitting, and writing "
+			"the radio's firmware, are off here\"}");
+		send_json(c, &b, 0);
+		return;
+	}
+	rc = usbpt_ctrl(in, request, value, windex, buf, len, &got, err);
+	if (rc == USB_CTRL_OK) {
+		sb_puts(&b, ",\"status\":\"ok\"");
+		if (in) {
+			sb_puts(&b, ",\"data\":\"");
+			sb_hex(&b, buf, got);
+			sb_puts(&b, "\"");
+		} else {
+			sb_puts(&b, ",\"written\":");
+			sb_int(&b, (unsigned long)got);
+		}
+	} else if (rc == USB_CTRL_STALL) {
+		sb_puts(&b, ",\"status\":\"stall\"");
+	} else {
+		sb_puts(&b, ",\"status\":\"error\",\"message\":");
+		sb_str(&b, err);
+	}
+	sb_puts(&b, "}");
+	send_json(c, &b, 0);
+	if (usbs.owner != me)
+		return;				/* it went while being answered */
+
+	if (rc == USB_CTRL_GONE) {
+		char why[USB_ERR_LEN];
+
+		snprintf(why, sizeof(why), "%s", err);
+		usb_drop(why);
+	} else if (rc == USB_CTRL_OK && !in && request == 1) {
+		/* the transceiver switched: the stream starts after the request went
+		   through, and stops (its transfers cancelled) after it did */
+		if (value == 1 && !usbs.streaming) {
+			if (usbpt_stream_start(err) != 0) {
+				char why[USB_ERR_LEN + 40];
+
+				snprintf(why, sizeof(why), "the radio's stream did not start: %s", err);
+				usb_drop(why);
+			} else {
+				usbs.streaming = 1;
+				usbs.seq = 0;
+				usbs.last_data = mono_ms();
+				c->discont = 0;
+			}
+		} else if (value == 0 && usbs.streaming) {
+			usbpt_stream_stop();
+			usbs.streaming = 0;
+		}
+	} else if (rc == USB_CTRL_OK && !in && request == 6 && len == 8) {
+		/* SAMPLE_RATE_SET: frequency and divider, little-endian; the socket's
+		   room follows the stream's rate */
+		uint32_t fr = (uint32_t)buf[0] | ((uint32_t)buf[1] << 8) | ((uint32_t)buf[2] << 16) |
+			((uint32_t)buf[3] << 24);
+		uint32_t div = (uint32_t)buf[4] | ((uint32_t)buf[5] << 8) | ((uint32_t)buf[6] << 16) |
+			((uint32_t)buf[7] << 24);
+
+		if (div != 0)
+			size_sndbuf_rate(c, (double)fr / (double)div);
+	}
+}
+
+/* A transfer completed: to the client that has the device, as a frame of
+   kind 0x02, unless its socket is still busy with the one before. */
+static void usb_send_chunk(const unsigned char *d, int len, int lost)
+{
+	struct client *c;
+	size_t payload, h;
+	unsigned char *p;
+	uint32_t seq = usbs.seq++;
+
+	if (usbs.owner < 0 || len <= 0)
+		return;
+	c = &clients[usbs.owner];
+	if (c->state != ST_OPEN)
+		return;
+	if (c->txlen != 0 || c->qcount != 0) {
+		c->dropped++;
+		c->discont = 1;
+		return;
+	}
+	if ((size_t)len > TX_SIZE - WS_MAX_HEADER - IQ_HEADER)
+		len = (int)(TX_SIZE - WS_MAX_HEADER - IQ_HEADER);
+	payload = IQ_HEADER + (size_t)len;
+	p = c->b->tx;
+	h = ws_write_header(p, WS_OP_BINARY, payload);
+	p[h] = 0x02;				/* USB bulk IN, as the device gave it */
+	p[h + 1] = (c->discont || lost) ? 0x01 : 0x00;
+	p[h + 2] = 0;
+	p[h + 3] = 0;
+	p[h + 4] = (unsigned char)(seq & 0xff);
+	p[h + 5] = (unsigned char)((seq >> 8) & 0xff);
+	p[h + 6] = (unsigned char)((seq >> 16) & 0xff);
+	p[h + 7] = (unsigned char)((seq >> 24) & 0xff);
+	memcpy(p + h + IQ_HEADER, d, (size_t)len);
+	c->txlen = h + payload;
+	c->txoff = 0;
+	c->t_progress = mono_ms();
+	c->discont = 0;
+	client_pump(c);
+}
+
+/* One turn of the loop for the HackRF's stream: libusb runs what is ready,
+   what completed goes to the client, and the transfers are read again. */
+static void usb_pump(const struct pollfd *p, int n)
+{
+	char why[USB_ERR_LEN];
+	int k;
+
+	if (!usbs.streaming)
+		return;
+	if (usbpt_service(p, n) < 0) {
+		snprintf(why, sizeof(why), "%s", usbpt_error());
+		usb_drop(why);
+		return;
+	}
+	for (k = 0; k < USB_PUMP_MAX && usbs.streaming; k++) {
+		const unsigned char *d = NULL;
+		int len = 0, lost = 0, r = usbpt_next(&d, &len, &lost);
+
+		if (r < 0) {
+			snprintf(why, sizeof(why), "%s", usbpt_error());
+			usb_drop(why);
+			return;
+		}
+		if (r == 0)
+			break;
+		usbs.last_data = mono_ms();
+		usb_send_chunk(d, len, lost);	/* (this may be the end of the owner: then usbpt_done is a no-op) */
+		usbpt_done();
+		if (usbs.streaming && usbpt_service(NULL, 0) < 0) {	/* the simulated radio: the next one's samples */
+			snprintf(why, sizeof(why), "%s", usbpt_error());
+			usb_drop(why);
+			return;
+		}
+	}
+}
+
+/* Once a turn: the open that waits for the gap, the linger, the list, the watchdog. */
+static void usb_timers(long long now)
+{
+	int i, subscribed = 0;
+
+	if (usbs.switch_pid > 0 && waitpid(usbs.switch_pid, NULL, WNOHANG) != 0)
+		usbs.switch_pid = 0;
+	if (usbs.pending >= 0 && now >= usbs.pending_due) {
+		struct client *c = &clients[usbs.pending];
+
+		usbs.pending = -1;
+		if (c->state == ST_OPEN)
+			usb_finish_open(c);
+	}
+	if (usbpt_is_open() && usbs.owner < 0 && usbs.pending < 0) {
+		if (!usbs.idle_since)
+			usbs.idle_since = now;
+		if (now - usbs.idle_since >= opt_linger_ms)
+			usb_device_close("nobody came back");
+	}
+	for (i = 0; i < n_slots; i++)
+		if (clients[i].state == ST_OPEN && clients[i].usb_list)
+			subscribed = 1;
+	if (subscribed && now - usbs.list_at >= USB_LIST_MS)
+		usb_list_send(1, NULL);
+	if (usbs.streaming && now - usbs.last_data > WATCHDOG_MS) {
+		logmsg("hackrf: no transfer completed for %d s", WATCHDOG_MS / 1000);
+		usb_drop("the radio stopped answering");
+	}
+}
+
+/* The longest the loop may sleep for the USB side's sake. */
+static int usb_wait_ms(long long now)
+{
+	int w = usbpt_wait_ms();
+
+	if (usbs.pending >= 0) {
+		long long left = usbs.pending_due - now;
+
+		if (left < 0)
+			left = 0;
+		if (w < 0 || left < w)
+			w = (int)left;
+	}
+	return w;
+}
+
 static void handle_command(struct client *c, const char *text, size_t len)
 {
 	struct json_obj o;
@@ -924,6 +1666,16 @@ static void handle_command(struct client *c, const char *text, size_t len)
 		cmd_close(c);
 	else if (strcmp(cmd->str, "ping") == 0)
 		cmd_ping(c, &o);
+	else if (strcmp(cmd->str, "usb_list") == 0)
+		cmd_usb_list(c);
+	else if (strcmp(cmd->str, "usb_open") == 0)
+		cmd_usb_open(c, &o);
+	else if (strcmp(cmd->str, "ctrl") == 0)
+		cmd_ctrl(c, &o);
+	else if (strcmp(cmd->str, "usb_switch") == 0)
+		cmd_usb_switch(c);
+	else if (strcmp(cmd->str, "usb_close") == 0)
+		cmd_usb_close(c);
 	else
 		send_error(c, "badrequest", "unknown cmd");
 }
@@ -1042,6 +1794,40 @@ static int ws_clients(void)
 	return n;
 }
 
+/* The names Mayhem Mobile's copy is opened at: mayhem.lan, and mayhem. and
+   the user's domain (the first line of <cert-dir>/domain, read each time, so
+   that a domain set later is taken at the next handshake). */
+static int host_is_mayhem(const char *host, size_t hlen)
+{
+	char path[600], line[160], name[200];
+	FILE *f;
+	size_t n;
+	int w;
+
+	if (ws_host_is(host, hlen, "mayhem.lan"))
+		return 1;
+	if (!opt_cert_dir)
+		return 0;
+	w = snprintf(path, sizeof(path), "%s/domain", opt_cert_dir);
+	if (w < 0 || (size_t)w >= sizeof(path))
+		return 0;
+	f = fopen(path, "r");
+	if (!f)
+		return 0;
+	if (!fgets(line, (int)sizeof(line), f))
+		line[0] = '\0';
+	fclose(f);
+	n = strlen(line);
+	while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ' || line[n - 1] == '\t'))
+		line[--n] = '\0';
+	for (w = 0; line[w] == ' ' || line[w] == '\t'; w++)
+		;
+	if (line[w] == '\0')
+		return 0;
+	snprintf(name, sizeof(name), "mayhem.%s", line + w);
+	return ws_host_is(host, hlen, name);
+}
+
 static void handle_http(struct client *c)
 {
 	static const char what[] =
@@ -1104,7 +1890,8 @@ static void handle_http(struct client *c)
 		/* nor a page under a name that somebody else's DNS has pointed at
 		   this router (DNS rebinding), where page and request do agree: the
 		   router is reached by an address, or by its own name */
-		if (!ws_host_is_address(host, hlen) && !ws_host_is_name(host, hlen, my_name)) {
+		if (!ws_host_is_address(host, hlen) && !ws_host_is_name(host, hlen, my_name) &&
+		    !host_is_mayhem(host, hlen)) {
 			logmsg("%s: refused, the page that asks is under a name that is not this router's", c->addr);
 			http_reply(c, "403 Forbidden", "", "Only the router's own web interface may use this.\n");
 			return;
@@ -1217,13 +2004,14 @@ static int listen_on(const char *addr, int port)
 	}
 }
 
-static void accept_clients(int lfd)
+static void accept_clients(int lfd, int tls)
 {
 	for (;;) {
 		struct sockaddr_storage ss;
 		socklen_t slen = sizeof(ss);
 		struct client *c = NULL;
 		struct bufs *b;
+		struct tls_conn *t = NULL;
 		int fd, i, on = 1;
 
 		memset(&ss, 0, sizeof(ss));
@@ -1245,10 +2033,20 @@ static void accept_clients(int lfd)
 			close(fd);		/* no room for it */
 			continue;
 		}
+		if (tls) {
+			/* the pair on disk is looked at now; with none, nobody is served */
+			t = tls_new(fd);
+			if (!t) {
+				free(b);
+				close(fd);
+				continue;
+			}
+		}
 		memset(c, 0, sizeof(*c));
 		c->fd = fd;
 		c->b = b;
-		c->state = ST_HTTP;
+		c->tls = t;
+		c->state = t ? ST_TLS : ST_HTTP;
 		c->t_state = c->t_progress = mono_ms();
 		addr_text(&ss, c->addr, sizeof(c->addr));
 		setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on));
@@ -1266,25 +2064,26 @@ static void accept_clients(int lfd)
 	}
 }
 
-static void client_read(struct client *c)
+/* One read. 1 when it took something in (and there may be more), else 0. */
+static int client_read_once(struct client *c)
 {
 	size_t room = RX_SIZE - 1 - c->rxlen;
 	ssize_t n;
 
 	if (room == 0) {
 		client_drop(c, "it sent too much");
-		return;
+		return 0;
 	}
-	n = recv(c->fd, c->rx + c->rxlen, room, 0);
+	n = cio_recv(c, c->rx + c->rxlen, room);
 	if (n == 0) {
 		client_drop(c, "it hung up");
-		return;
+		return 0;
 	}
 	if (n < 0) {
 		if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
-			return;
+			return 0;
 		client_drop(c, "the connection broke");
-		return;
+		return 0;
 	}
 	c->rxlen += (size_t)n;
 	if (c->state == ST_HTTP)
@@ -1293,6 +2092,38 @@ static void client_read(struct client *c)
 		handle_frames(c);
 	else
 		c->rxlen = 0;			/* told to go: not listened to any more */
+	return 1;
+}
+
+static void client_read(struct client *c)
+{
+	/* what TLS has decrypted already is not something poll() can see */
+	while (client_read_once(c) && c->state != ST_FREE && c->tls && tls_pending(c->tls))
+		;
+}
+
+/* A client of the TLS port, still in its handshake: one more step, as far as
+   the socket lets it. When it is through, the request (which may have come
+   with the last of it) is read. */
+static void tls_step(struct client *c)
+{
+	char err[160];
+	int want = 0, r = tls_handshake(c->tls, &want, err, sizeof(err));
+
+	if (r == 0) {
+		c->hs_out = want == TLS_WANT_WRITE;
+		return;
+	}
+	if (r < 0) {
+		logmsg("%s: TLS handshake failed: %s", c->addr, err);
+		client_drop(c, "no TLS handshake");
+		return;
+	}
+	c->state = ST_HTTP;
+	c->t_state = c->t_progress = mono_ms();
+	if (opt_verbose)
+		logmsg("%s: TLS, %s", c->addr, tls_cipher(c->tls));
+	client_read(c);
 }
 
 /* ---------- the stream ---------- */
@@ -1392,7 +2223,9 @@ static void timers(void)
 	for (i = 0; i < n_slots; i++) {
 		struct client *c = &clients[i];
 
-		if (c->state == ST_HTTP && now - c->t_state > HANDSHAKE_MS)
+		if (c->state == ST_TLS && now - c->t_state > TLS_MS)
+			client_drop(c, "no TLS handshake in time");
+		else if (c->state == ST_HTTP && now - c->t_state > HANDSHAKE_MS)
 			client_drop(c, "no request came");
 		else if (c->state == ST_CLOSING && now - c->t_state > CLOSING_MS)
 			client_drop(c, "told to go");
@@ -1405,6 +2238,7 @@ static void timers(void)
 		if (now - dev.idle_since >= opt_linger_ms)
 			device_close("nobody came back");
 	}
+	usb_timers(now);
 	if (n_streaming > 0 && now - last_status >= STATUS_MS)
 		status_all();
 	if (opt_verbose && dev.h && dev.active && now - dev.said_at >= 10000) {
@@ -1422,11 +2256,16 @@ static void timers(void)
 
 static void usage(FILE *f)
 {
-	fputs("usage: pirate-websdr [--port 8073] [--bind ADDR] [--state-file PATH] [--sim]\n"
-	      "                     [--linger SEC] [--max-clients N] [--any-origin] [--verbose]\n"
+	fputs("usage: pirate-websdr [--port 8073] [--tls-port N --cert-dir DIR] [--bind ADDR]\n"
+	      "                     [--state-file PATH] [--sim] [--linger SEC] [--max-clients N]\n"
+	      "                     [--any-origin] [--verbose]\n"
 	      "\n"
-	      "The radio's samples for the web interface's Listen page, over a WebSocket.\n"
+	      "The radio's samples for the web interface's Listen page, over a WebSocket,\n"
+	      "and the HackRF's USB for Mayhem Mobile.\n"
 	      "  --port N          the port to listen on (8073)\n"
+	      "  --tls-port N      also listen for WebSockets over TLS on this port (needs --cert-dir)\n"
+	      "  --cert-dir DIR    server.crt and server.key (PEM) are in DIR, and domain, if there is\n"
+	      "                    one: the user's domain, whose mayhem. name is a page of ours\n"
 	      "  --bind ADDR       one address to listen on (every address)\n"
 	      "  --state-file PATH while a radio is open: a file holding its kind\n"
 	      "  --sim             a simulated radio stands in for the real ones\n"
@@ -1467,6 +2306,16 @@ static int parse_args(int argc, char **argv)
 				return -1;
 			opt_port = (int)p;
 			i++;
+		} else if (strcmp(a, "--tls-port") == 0) {
+			long p = strtol(v, &e, 10);
+
+			if (*e || p < 1 || p > 65535)
+				return -1;
+			opt_tls_port = (int)p;
+			i++;
+		} else if (strcmp(a, "--cert-dir") == 0) {
+			opt_cert_dir = v;
+			i++;
 		} else if (strcmp(a, "--bind") == 0) {
 			opt_bind = v;
 			i++;
@@ -1497,9 +2346,9 @@ static int parse_args(int argc, char **argv)
 int main(int argc, char **argv)
 {
 	struct sigaction sa;
-	int lfd, i;
+	int lfd, tfd = -1, i;
 
-	if (parse_args(argc, argv) != 0) {
+	if (parse_args(argc, argv) != 0 || (opt_tls_port && (!opt_cert_dir || opt_tls_port == opt_port))) {
 		usage(stderr);
 		return 2;
 	}
@@ -1512,6 +2361,11 @@ int main(int argc, char **argv)
 	opt_sim = 1;
 	dev.ops = &source_sim;
 #endif
+	usbpt_init(opt_sim);			/* the simulated HackRF too, with --sim */
+	usbs.owner = usbs.pending = -1;
+	usbs.handed_ms = HANDED_MS;
+	if (getenv("PIRATE_WEBSDR_HANDED_MS"))		/* for the tests */
+		usbs.handed_ms = atoll(getenv("PIRATE_WEBSDR_HANDED_MS"));
 
 	memset(&sa, 0, sizeof(sa));
 	sigemptyset(&sa.sa_mask);
@@ -1540,50 +2394,102 @@ int main(int argc, char **argv)
 			opt_port, strerror(errno));
 		return 1;
 	}
+	/* A TLS port that cannot be had costs the TLS port only: the Listen page, on the
+	   plain one, goes on. */
+	if (opt_tls_port) {
+		if (tls_init(opt_cert_dir) != 0) {
+			logmsg("no TLS: --tls-port needs a build with TLS (make TLS=1), and a usable --cert-dir; "
+				"serving the plain port only");
+		} else {
+			tfd = listen_on(opt_bind, opt_tls_port);
+			if (tfd >= 0 && set_nonblock(tfd) != 0) {
+				close(tfd);
+				tfd = -1;
+			}
+			if (tfd < 0)
+				logmsg("no TLS: cannot listen on %s%sport %d: %s; serving the plain port only",
+					opt_bind ? opt_bind : "", opt_bind ? ", " : "", opt_tls_port, strerror(errno));
+		}
+	}
 	logmsg("pirate-websdr " VERSION ": listening on port %d%s", opt_port,
 		opt_sim ? ", with a simulated radio" : "");
+	if (tfd >= 0)
+		logmsg("and, with TLS, on port %d", opt_tls_port);
 
 	while (!got_term) {
-		struct pollfd fds[1 + MAX_SLOTS];
-		int slot[1 + MAX_SLOTS];
-		int nfds = 1;
+		struct pollfd fds[2 + MAX_SLOTS + USB_MAX_POLLFDS];
+		int slot[2 + MAX_SLOTS];
+		int nfds = 2, ubase, nusb = 0, timeout, uwait, pr;
 
 		if (got_release) {
 			got_release = 0;
+			usbs.handed_at = mono_ms();
 			if (dev.h)
 				device_drop("the radio was handed to another job");
+			if (usbpt_is_open() || usbs.pending >= 0)
+				usb_drop("the radio was handed to another job");
 		}
 
 		fds[0].fd = lfd;
 		fds[0].events = POLLIN;
 		fds[0].revents = 0;
+		fds[1].fd = tfd;		/* -1: poll() skips it */
+		fds[1].events = tfd >= 0 ? POLLIN : 0;
+		fds[1].revents = 0;
 		for (i = 0; i < n_slots; i++) {
 			if (clients[i].state == ST_FREE)
 				continue;
 			fds[nfds].fd = clients[i].fd;
-			fds[nfds].events = (short)(POLLIN | (clients[i].txlen > 0 ? POLLOUT : 0));
+			fds[nfds].events = client_events(&clients[i]);
 			fds[nfds].revents = 0;
 			slot[nfds] = i;
 			nfds++;
 		}
+		ubase = nfds;
+		if (usbs.streaming) {
+			nusb = usbpt_pollfds(&fds[nfds], USB_MAX_POLLFDS);
+			nfds += nusb;
+		}
 
 		/* while the stream runs, waiting for samples (pump_radio) is the pause */
-		if (poll(fds, (nfds_t)nfds, (dev.h && dev.active) ? 0 : IDLE_MS) > 0) {
-			for (i = 1; i < nfds; i++) {
+		timeout = (dev.h && dev.active) ? 0 : IDLE_MS;
+		uwait = usb_wait_ms(mono_ms());
+		if (uwait >= 0 && uwait < timeout)
+			timeout = uwait;
+		pr = poll(fds, (nfds_t)nfds, timeout);
+		if (pr > 0) {
+			for (i = 2; i < ubase; i++) {
 				struct client *c = &clients[slot[i]];
 
-				if (c->state != ST_FREE && (fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)))
+				if (c->state == ST_TLS) {
+					if (fds[i].revents)
+						tls_step(c);
+					continue;
+				}
+				/* a TLS read that waits for the socket to take bytes (a renegotiation, say) is
+				   tried again on POLLOUT, or poll() would return at once for ever */
+				if (c->state != ST_FREE && ((fds[i].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL)) ||
+				    (c->tls && c->rd_want == TLS_WANT_WRITE && (fds[i].revents & POLLOUT))))
 					client_read(c);
-				if (c->state != ST_FREE && (fds[i].revents & POLLOUT))
+				/* a TLS write that waited for the peer is tried again whenever the
+				   socket stirs, not only when it can take bytes */
+				if (c->state != ST_FREE && c->txlen > 0 &&
+				    ((fds[i].revents & POLLOUT) || (c->tls && fds[i].revents)))
 					client_pump(c);
 			}
 			if (fds[0].revents & POLLIN)
-				accept_clients(lfd);
+				accept_clients(lfd, 0);
+			if (fds[1].revents & POLLIN)
+				accept_clients(tfd, 1);
+		} else {
+			for (i = ubase; i < nfds; i++)
+				fds[i].revents = 0;
 		}
 
 		timers();
 		if (dev.h && dev.active)
 			pump_radio();
+		usb_pump(&fds[ubase], nusb);
 	}
 
 	/* told to stop: the radio first, in order; then the listeners */
@@ -1591,13 +2497,26 @@ int main(int argc, char **argv)
 		kick_all("the receiver's stream is shutting down");
 		device_close("shutting down");
 	}
+	if (usbpt_is_open()) {
+		int owner = usbs.owner;
+
+		usbs.owner = usbs.pending = -1;
+		if (owner >= 0 && clients[owner].state == ST_OPEN)
+			send_usb_gone(&clients[owner], "the receiver's stream is shutting down");
+		usb_device_close("shutting down");
+	}
+	usbpt_exit();
 	for (i = 0; i < n_slots; i++) {
 		if (clients[i].state != ST_FREE) {
+			if (clients[i].tls)
+				tls_free(clients[i].tls);
 			close(clients[i].fd);
 			free(clients[i].b);
 		}
 	}
 	close(lfd);
+	if (tfd >= 0)
+		close(tfd);
 	state_clear();
 	logmsg("stopped");
 	return 0;

@@ -64,4 +64,8 @@ int ws_host_is_address(const char *host, size_t hlen);
    (This machine's own name, as its network knows it.) Letter case is ignored. */
 int ws_host_is_name(const char *host, size_t hlen, const char *name);
 
+/* Is the host of a Host header exactly <name> (no .local or .lan added)?
+   Letter case is ignored. */
+int ws_host_is(const char *host, size_t hlen, const char *name);
+
 #endif

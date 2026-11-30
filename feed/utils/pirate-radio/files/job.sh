@@ -170,7 +170,11 @@ job_websdr() {
 	config_get port "$JOB" port 8073
 	mkdir -p "$PIRATE_STATE"
 	# shellcheck disable=SC2086
-	exec pirate-websdr --port "$port" --state-file "$PIRATE_STATE/websdr" $EXTRA
+	# The TLS port is for Mayhem Mobile (an https page, which a browser lets
+	# open only wss://): its certificate is pirate-cert's, which may not exist
+	# yet; the bridge listens regardless and picks the pair up when it appears.
+	exec pirate-websdr --port "$port" --tls-port 8074 --cert-dir /etc/pirate-cert \
+		--state-file "$PIRATE_STATE/websdr" $EXTRA
 }
 
 job_rtl_tcp() {

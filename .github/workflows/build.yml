@@ -115,11 +115,15 @@ jobs:
       # against its simulated radio, and again under the address and
       # undefined-behaviour sanitizers. With SoapySDR's headers installed, the
       # source for the real radios is built as well, and tested with a
-      # stand-in for the library and its drivers behind it.
+      # stand-in for the library and its drivers behind it. OpenSSL's headers
+      # put the TLS port in (wss, for Mayhem Mobile) and libusb's the USB
+      # pass-through's real backend, which is compiled and, without a HackRF,
+      # tested as far as the sysfs listing; its simulated HackRF is tested end
+      # to end.
       - name: Bridge (the router's side)
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q libsoapysdr-dev
+          sudo apt-get install -y -q libsoapysdr-dev libssl-dev libusb-1.0-0-dev
           sh tests/websdr/run.sh
 
   full:

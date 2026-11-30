@@ -8,7 +8,7 @@
 
 #define JSON_MAX_FIELDS 8	/* more are checked, then left out */
 #define JSON_KEY_MAX 16		/* longer keys and texts are cut short */
-#define JSON_STR_MAX 64
+#define JSON_STR_MAX 144	/* a ctrl's data is up to 128 hex digits (DESIGN.md, Part 5) */
 
 enum { JSON_STRING, JSON_NUMBER, JSON_BOOL, JSON_NULL };
 
