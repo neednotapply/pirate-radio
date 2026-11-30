@@ -113,6 +113,8 @@ define Package/pirate-radio-ui/install
 	# and cron, look for a new version and renew the certificate.
 	$(INSTALL_DIR) $(1)/usr/share/pirate-mayhem
 	$(INSTALL_DATA) ./root/usr/share/pirate-mayhem/index.html $(1)/usr/share/pirate-mayhem/index.html
+	# The stand-in for WebUSB that pirate-mayhem puts in every copy it saves (the radio is the router's)
+	$(INSTALL_DATA) ./root/usr/share/pirate-mayhem/mayhem-usb.js $(1)/usr/share/pirate-mayhem/mayhem-usb.js
 	$(INSTALL_BIN) ./root/usr/sbin/pirate-mayhem $(1)/usr/sbin/pirate-mayhem
 	$(INSTALL_BIN) ./root/etc/init.d/pirate-mayhem $(1)/etc/init.d/pirate-mayhem
 	$(INSTALL_BIN) ./root/usr/sbin/pirate-cert $(1)/usr/sbin/pirate-cert

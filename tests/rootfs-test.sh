@@ -3074,10 +3074,13 @@ cat > "$MM/bin/sync" <<'EOF'
 exit 0
 EOF
 chmod 755 "$MM/bin/uclient-fetch" "$MM/bin/pirate-mayhem-wait" "$MM/bin/df" "$MM/bin/usb-stub" "$MM/bin/sync"
+# The stand-in for WebUSB the firmware ships (mayhem-usb.js): a file of its own here, so that
+# a newer one can be "shipped" by changing it
+echo "// the stand-in for WebUSB, version 1" > "$MM/standin.js"
 mmenv() {
 	env PATH="$MM/bin:$PATH" PIRATE_PROC="$MM/proc" PIRATE_MAYHEM_MOUNT="$MM/mnt" \
 		PIRATE_MAYHEM_RUN="$MM/run" PIRATE_MAYHEM_URL=https://example.test/mayhem-mobile/ \
-		PIRATE_MAYHEM_MIN_FREE_MB="${MM_MIN_FREE:-1}" PIRATE_MAYHEM_MAX_BYTES="${MM_MAX:-}" PIRATE_MAYHEM_MANIFEST="$MM/flash/manifest" PIRATE_USB="$MM/bin/usb-stub" MM_BASE=https://example.test/mayhem-mobile/ MM_CTL="$MM/ctl" MM_WEB="$MM/web" MM_NEW="$MM/mnt/mayhem-mobile/new" "$@"
+		PIRATE_MAYHEM_MIN_FREE_MB="${MM_MIN_FREE:-1}" PIRATE_MAYHEM_MAX_BYTES="${MM_MAX:-}" PIRATE_MAYHEM_MANIFEST="$MM/flash/manifest" PIRATE_USB="$MM/bin/usb-stub" PIRATE_MAYHEM_STANDIN="$MM/standin.js" MM_BASE=https://example.test/mayhem-mobile/ MM_CTL="$MM/ctl" MM_WEB="$MM/web" MM_NEW="$MM/mnt/mayhem-mobile/new" "$@"
 }
 # mm: the tool, with the card in (mmn: with no card)
 mm() { cp "$MM/proc/mounts.card" "$MM/proc/mounts"; mmenv pirate-mayhem "$@"; }
@@ -3104,6 +3107,7 @@ mm_site() {
 	rm -rf "$MM/web"
 	mkdir -p "$MM/web/assets" "$MM/web/build"
 	echo "<html>$2</html>" > "$MM/web/index.html"
+	echo '<head><meta charset="utf-8"></head>' >> "$MM/web/index.html"
 	# (over 512 bytes, so that the limits of the files that follow are told apart)
 	printf '<!-- %0600d -->\n' 0 >> "$MM/web/index.html"
 	echo "// sw $2" > "$MM/web/sw.js"
@@ -3146,10 +3150,10 @@ check "mayhem: status: the copy's version" [ "$(jsonfilter -i "$MM/status.json" 
 check "mayhem: status: the copy's commit" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.commit')" = aaaa111 ]
 check "mayhem: status: when the copy was built" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.built_at')" = 2026-11-29T19:16:42Z ]
 check "mayhem: status: when it was saved" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.saved_at')" -gt 1700000000 ]
-# index, assets, build, version, sw.js, and precache.json
-check "mayhem: status: six files" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.files')" = 6 ]
+# index, assets, build, version, sw.js, precache.json, and the stand-in for WebUSB
+check "mayhem: status: seven files" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.files')" = 7 ]
 mm_bytes=0
-for f in index.html sw.js assets/a.json build/app.js version.json precache.json; do
+for f in index.html sw.js assets/a.json build/app.js version.json precache.json mayhem-usb.js; do
 	mm_bytes=$((mm_bytes + $(wc -c < "$SITE/$f")))
 done
 check "mayhem: status: the bytes of them all" [ "$(jsonfilter -i "$MM/status.json" -e '@.copy.bytes')" = "$mm_bytes" ]
@@ -3162,10 +3166,23 @@ check "mayhem: the card holds only the copy and the last check" [ "$(ls "$MM/mnt
 # The copy is checked against a list of its files kept on the flash, and served (by the
 # link in the web server's root) only while it matches
 check "mayhem: verify: the list is on the flash, not on the card" [ -s "$MM/flash/manifest" -a ! -e "$SITE/manifest" ]
-check "mayhem: verify: it has every file of the copy and its note" [ "$(wc -l < "$MM/flash/manifest")" = 7 ]
+check "mayhem: verify: it has every file of the copy and its note" [ "$(wc -l < "$MM/flash/manifest")" = 8 ]
 check "mayhem: verify: with each file's md5sum and relative path" grep -q "^$(md5sum < "$SITE/index.html" | cut -d' ' -f1)[ ][ *]./index.html$" "$MM/flash/manifest"
 check "mayhem: verify: the link the web server serves the copy by is in place" [ -e "$MM/run/www/mayhem-mobile/index.html" ]
 check "mayhem: verify: status: the copy is verified" [ "$(mm status | jsonfilter -e '@.copy.verified')" = true ]
+# The stand-in for WebUSB is in the copy: the file, a script tag for it right after <head>, and
+# a line in the list the service worker keeps; and the list on the flash is of the files as they are now
+check "mayhem: stand-in: the file is in the copy" cmp -s "$MM/standin.js" "$SITE/mayhem-usb.js"
+check "mayhem: stand-in: the start page loads it, right after <head>" grep -q '^<head><script src="./mayhem-usb.js"></script><meta charset="utf-8"></head>$' "$SITE/index.html"
+check "mayhem: stand-in: once" [ "$(grep -c 'mayhem-usb.js' "$SITE/index.html")" = 1 ]
+check "mayhem: stand-in: the rest of the start page is as it was" has "$SITE/index.html" "<html>one</html>"
+check "mayhem: stand-in: the site's list names it" [ "$(jsonfilter -i "$SITE/precache.json" -e '@.files[*]' | grep -cx './mayhem-usb.js')" = 1 ]
+check "mayhem: stand-in: and what it listed before, and its commit" [ "$(jsonfilter -i "$SITE/precache.json" -e '@.files[*]' | wc -l)" = 5 -a "$(mm_commit)" = aaaa111 ]
+check "mayhem: stand-in: the list on the flash has the start page as injected" grep -q "^$(md5sum < "$SITE/index.html" | cut -d' ' -f1)[ ][ *]./index.html$" "$MM/flash/manifest"
+check "mayhem: stand-in: the list has the site's list as changed" grep -q "^$(md5sum < "$SITE/precache.json" | cut -d' ' -f1)[ ][ *]./precache.json$" "$MM/flash/manifest"
+check "mayhem: stand-in: the list has the stand-in" grep -q "^$(md5sum < "$SITE/mayhem-usb.js" | cut -d' ' -f1)[ ][ *]./mayhem-usb.js$" "$MM/flash/manifest"
+check "mayhem: stand-in: every file of the copy matches the list" sh -c "cd '$SITE' && md5sum -c '$MM/flash/manifest' > /dev/null 2>&1"
+check "mayhem: stand-in: the site's own file was not changed" has "$MM/web/index.html" "^<head><meta"
 check "mayhem: status: a card not shared without a password is not reported" [ "$(mm status | jsonfilter -e '@.card_shared_open')" = false ]
 echo 1 > "$MM/ctl/card-open"
 check "mayhem: status: a card shared with no share password is reported" [ "$(mm status | jsonfilter -e '@.card_shared_open')" = true ]
@@ -3207,7 +3224,7 @@ mm_tamper "a file changed" 'echo evil >> "$SITE/build/app.js"'
 mm_tamper "a file deleted" 'rm "$SITE/assets/a.json"'
 mm_tamper "a file added" 'echo x > "$SITE/extra.txt"'
 mm_tamper "no list (a copy from before there was one)" 'rm -f "$MM/flash/manifest"'
-check "mayhem: verify: the list is written again with the repair" [ "$(wc -l < "$MM/flash/manifest")" = 7 ]
+check "mayhem: verify: the list is written again with the repair" [ "$(wc -l < "$MM/flash/manifest")" = 8 ]
 
 # The copy is served only while nobody but the owner can write the card over the network:
 # not shared, or shared with a share password. What is on the card is served as it is when
@@ -3309,6 +3326,81 @@ check "mayhem: --force: fetched the files again" [ "$(wc -l < "$MM/ctl/log")" -g
 rm -f "$SITE/.pirate-mayhem"
 mm_reset
 check "mayhem: a copy without its note is fetched again" [ "$(mm update | mm_res)" = updated ]
+
+# A newer stand-in for WebUSB, shipped later (a package or firmware update), is put in the copy there
+# is by check, with no download of the site, and the list on the flash is made to match
+echo "// the stand-in for WebUSB, version 2" > "$MM/standin.js"
+mm_reset
+mm check
+check "mayhem: a newer stand-in: check puts it in the copy" cmp -s "$MM/standin.js" "$SITE/mayhem-usb.js"
+check "mayhem: ...without fetching the site again" [ ! -s "$MM/ctl/log" ]
+check "mayhem: ...the list on the flash has it" grep -q "^$(md5sum < "$SITE/mayhem-usb.js" | cut -d' ' -f1)[ ][ *]./mayhem-usb.js$" "$MM/flash/manifest"
+check "mayhem: ...the copy still verifies, and is served" [ "$(mm status | jsonfilter -e '@.copy.verified')" = true -a -e "$MM/run/www/mayhem-mobile/index.html" ]
+check "mayhem: ...the start page loads it once, and the list names it once" [ "$(grep -c 'mayhem-usb.js' "$SITE/index.html")" = 1 -a "$(jsonfilter -i "$SITE/precache.json" -e '@.files[*]' | grep -cx './mayhem-usb.js')" = 1 ]
+check "mayhem: ...nothing else was left on the card" [ "$(ls "$MM/mnt/mayhem-mobile" | tr '
+' ' ')" = "last-check.json site " ]
+mm_bytes=0
+for f in index.html sw.js assets/a.json build/app.js version.json precache.json mayhem-usb.js; do
+	mm_bytes=$((mm_bytes + $(wc -c < "$SITE/$f")))
+done
+check "mayhem: ...the note's counts are of the files as they are" [ "$(mm status | jsonfilter -e '@.copy.files')" = 7 -a "$(mm status | jsonfilter -e '@.copy.bytes')" = "$mm_bytes" ]
+check "mayhem: ...and the commit is as it was" [ "$(mm_commit)" = aaaa111 ]
+# The same by start, which also runs an update in the background (that fetches only the list: nothing is new)
+echo "// the stand-in for WebUSB, version 3" > "$MM/standin.js"
+mm_reset
+mm start > /dev/null
+check "mayhem: a newer stand-in: start puts it in the copy" cmp -s "$MM/standin.js" "$SITE/mayhem-usb.js"
+mm_idle
+check "mayhem: ...and the update it started fetched only the list" [ "$(wc -l < "$MM/ctl/log")" = 1 ]
+check "mayhem: ...and the copy is verified and served" [ "$(mm status | jsonfilter -e '@.copy.verified')" = true -a -e "$MM/run/www/mayhem-mobile/index.html" ]
+# A stand-in that is not the one shipped (the copy was changed, or is older than the firmware) with the card
+# open to writing: the copy is not touched, and is not served
+echo 1 > "$MM/ctl/card-open"
+echo "// the stand-in for WebUSB, version 4" > "$MM/standin.js"
+mm_reset
+mm check
+check "mayhem: a newer stand-in with the card open to writing: the copy is not touched" [ "$(sed -n 1p "$SITE/mayhem-usb.js")" = "// the stand-in for WebUSB, version 3" ]
+rm -f "$MM/ctl/card-open"
+mm check
+check "mayhem: ...the card closed: it goes in at the next check" cmp -s "$MM/standin.js" "$SITE/mayhem-usb.js"
+check "mayhem: ...and the copy is served" [ "$(mm status | jsonfilter -e '@.copy.verified')" = true ]
+# A start page that has the script tag already is left as it is (once, and the list not doubled)
+mm_site aaaa555 tagged "$FILES" 88
+printf '<html>tagged</html>
+<head><script src="./mayhem-usb.js"></script></head>
+' > "$MM/web/index.html"
+mm_reset
+r=$(mm update)
+check "mayhem: a start page with the tag already: updated" [ "$(echo "$r" | mm_res)" = updated ]
+check "mayhem: ...it is there once" [ "$(grep -c 'mayhem-usb.js' "$SITE/index.html")" = 1 ]
+check "mayhem: ...and as the site had it" cmp -s "$MM/web/index.html" "$SITE/index.html"
+check "mayhem: ...the stand-in is in the copy, and the copy verifies" [ -f "$SITE/mayhem-usb.js" -a "$(mm status | jsonfilter -e '@.copy.verified')" = true ]
+# Run again over the same site (forced): the same copy, the tag still once
+mm_reset
+mm update --force > /dev/null
+check "mayhem: run twice: the tag is still once, and the list names it once" [ "$(grep -c 'mayhem-usb.js' "$SITE/index.html")" = 1 -a "$(jsonfilter -i "$SITE/precache.json" -e '@.files[*]' | grep -cx './mayhem-usb.js')" = 1 ]
+mm_site aaaa111 one "$FILES" 83
+mm_reset
+mm update > /dev/null
+# A start page with no <head> fails the update, and the live copy stays as it was
+mm_tree=$(cd "$SITE" && find . -type f | sort | xargs md5sum)
+mm_site aaaa666 nohead "$FILES" 89
+echo "<html>nohead</html>" > "$MM/web/index.html"
+mm_reset
+r=$(mm update)
+check "mayhem: a start page with no <head>: failed" [ "$(echo "$r" | mm_res)" = failed ]
+check "mayhem: ...saying why" [ -n "$(echo "$r" | jsonfilter -e '@.message' | grep '<head>')" ]
+check "mayhem: ...the live copy is as it was" [ "$(cd "$SITE" && find . -type f | sort | xargs md5sum)" = "$mm_tree" ]
+check "mayhem: ...and still served, with no staging left" [ -e "$MM/run/www/mayhem-mobile/index.html" -a ! -e "$MM/mnt/mayhem-mobile/new" ]
+# No stand-in on this firmware: no copy is saved without it
+mm_site aaaa777 nostandin "$FILES" 90
+mm_reset
+cp "$MM/proc/mounts.card" "$MM/proc/mounts"
+r=$(mmenv env PIRATE_MAYHEM_STANDIN="$MM/none.js" pirate-mayhem update)
+check "mayhem: no stand-in to put in: failed, and the live copy is as it was" [ "$(echo "$r" | mm_res)" = failed -a "$(cd "$SITE" && find . -type f | sort | xargs md5sum)" = "$mm_tree" ]
+mm_site aaaa111 one "$FILES" 83
+mm_reset
+mm update > /dev/null
 
 # A new commit: swapped in whole, the old copy gone
 mm_site bbbb222 two '"./","./build/app.js","./version.json","./assets/b.json","./index.html"' 84

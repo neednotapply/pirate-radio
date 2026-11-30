@@ -18,7 +18,7 @@ what is about by asking (see *A Bluetooth dongle*).
 | Job | Radio | What | Live | On the card |
 |---|---|---|---|---|
 | `soapy` | both | SoapySDR network server for SDR++, GQRX, CubicSDR, SDRangel, GNU Radio | `tcp://<router>:55132` | – |
-| `websdr` | both | the receiver in the web UI (its *Listen* page): the radio's raw samples to the browser, which does the rest | `ws://<router>:8073` | – |
+| `websdr` | both | the receiver in the web UI (its *Listen* page): the radio's raw samples to the browser, which does the rest | `ws://<router>:8073`, `wss://<router>:8074` | – |
 | `rtltcp` | RTL-SDR | rtl_tcp server (SDR#, SDR++, GQRX) | `<router>:1234` | – |
 | `adsb` | RTL-SDR (or HackRF) | aircraft, 1090 MHz (dump1090; readsb on the HackRF) | map on `:8080`, SBS `:30003`, Beast `:30005` | aircraft table every minute |
 | `ism` | RTL-SDR (or HackRF) | sensors, remotes, meters on 433/868/915 MHz (rtl_433, 200+ protocols) | `:8433` | JSON lines |
@@ -392,9 +392,18 @@ app by someone else that brings PortaPack Mayhem's receivers to a browser over
 WebUSB, has a page of its own. The router keeps a copy of it on the microSD card
 (`mayhem-mobile/` at the card's root) and serves it over HTTPS on port 8443, so
 it works with no internet; *Open Mayhem Mobile* opens it in a new tab. The
-HackRF, PortaPack or RTL-SDR plugs into the phone or computer that opens it, not
-into the router, and the browser must be Chrome or Edge (not on an iPhone or
-iPad). `pirate-mayhem` fetches the files the site lists (its `precache.json`)
+radio it drives is the one plugged into the router (a HackRF, or a PortaPack in
+HackRF mode), not one on the phone or computer that opens it: the copy carries a
+stand-in for WebUSB (`mayhem-usb.js`, loaded ahead of the app) that passes the
+app's USB requests over a WebSocket (port 8074, encrypted, with the router's
+certificate) to `pirate-websdr`, which makes them on the HackRF and sends the
+samples back. Receive only (transmitting, and writing the radio's firmware, are
+refused), one person at a time: while the Listen page or a decoder job has the
+radio, Mayhem Mobile can't have it (CONNECT again once it is free). A PortaPack
+in Mayhem mode is switched to HackRF mode when CONNECT is tapped, never just by
+opening the page. Made for Chrome; other browsers are untested. `pirate-mayhem` puts the stand-in in every copy it saves, and a newer
+one that comes with a firmware update goes into the copy there is, without
+downloading the site again. `pirate-mayhem` fetches the files the site lists (its `precache.json`)
 and swaps the new copy in only when every one has arrived, so a poor connection
 never leaves the old one broken; it looks when the router gets online and every
 6 hours, and *Check now* on the page does it too (that asks for the password).
@@ -1054,7 +1063,9 @@ Tested in this repository's tests and builds:
   where a scan looks next, up the dial or down it; the squelch that sets
   itself by the same noise; the lines that come after the radio has
   moved, which are not measured on; and what is made of the favourites a
-  browser kept (`node tests/sdr/run.js`, 94 tests); and the
+  browser kept, and the stand-in for WebUSB that Mayhem Mobile's copy carries,
+  against a mock of the bridge's pass-through (`node tests/sdr/run.js`, 94 tests);
+  and the
   bridge, built for the machine
   at hand with its simulated radio, through its protocol end to end, then
   with the engine run against it, then again under the address and

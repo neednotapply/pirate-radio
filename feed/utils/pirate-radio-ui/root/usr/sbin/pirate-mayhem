@@ -12,6 +12,12 @@
 #   new/              an update being fetched (gone when it is done)
 #   old/              the last copy, for the moment of the swap
 #   last-check.json   when the last check ran, and what came of it
+# Every copy carries the stand-in for WebUSB (mayhem-usb.js, shipped with the
+# firmware): the file, a script tag for it after <head> in index.html, and a line
+# for it in precache.json, so the app's only radio is the router's (the bridge
+# pirate-websdr does the USB). The list of md5sums is of the files as they are
+# after that. A newer stand-in is put in the copy there is by "start" and "check",
+# with no download of the site (apply_standin).
 # site/.pirate-mayhem is a small note the update writes last: when it was
 # saved, how many files, how many bytes. Only a lock and the progress of a
 # running update (/var/run/pirate-mayhem) are kept on the card's side of things
@@ -66,6 +72,7 @@ SELF=${PIRATE_MAYHEM_SELF:-$0}
 MANIFEST=${PIRATE_MAYHEM_MANIFEST:-/etc/pirate-mayhem/manifest}
 WWW=${PIRATE_MAYHEM_WWW:-$RUN/www}
 USB=${PIRATE_USB:-/usr/sbin/pirate-usb}
+STANDIN=${PIRATE_MAYHEM_STANDIN:-/usr/share/pirate-mayhem/mayhem-usb.js}
 
 SITE=$BASE/site
 NEW=$BASE/new
@@ -276,6 +283,117 @@ validate_list() {
 	EOF
 }
 
+# The stand-in for WebUSB (mayhem-usb.js, shipped with the firmware) is part of
+# every copy: the file itself, a script tag for it just after <head> in the
+# start page, and a line for it in the list of files the app's service worker
+# keeps (precache.json). The only radio the app can see is then the router's.
+TAG='<script src="./mayhem-usb.js"></script>'
+# The most the stand-in may be (a plain script of a few tens of KB)
+MAX_STANDIN=1048576
+
+# inject <folder>: put the stand-in in <folder>, and into the index.html and
+# precache.json that are there. Prints why not, and fails, if it can't. A start
+# page that has the tag already is left as it is; one with no <head> is refused.
+inject() {
+	local d="$1"
+	if [ ! -s "$STANDIN" ] || [ "$(wc -c < "$STANDIN")" -gt "$MAX_STANDIN" ]; then
+		echo "the stand-in for WebUSB is missing from this firmware, or too big"
+		return 1
+	fi
+	cp "$STANDIN" "$d/mayhem-usb.js" || { echo "can't write to the card"; return 1; }
+	if ! grep -qF "$TAG" "$d/index.html"; then
+		if ! grep -qF '<head>' "$d/index.html"; then
+			echo "its start page has no <head> to put the stand-in for WebUSB after"
+			return 1
+		fi
+		if ! awk -v tag="$TAG" '!done && (i = index($0, "<head>")) { $0 = substr($0, 1, i + 5) tag substr($0, i + 6); done = 1 } { print }' 			"$d/index.html" > "$d/index.html.tmp" || ! mv "$d/index.html.tmp" "$d/index.html"; then
+			echo "can't write to the card"
+			return 1
+		fi
+	fi
+	if ! json_field "$d/precache.json" '@.files[*]' | grep -qx './mayhem-usb.js'; then
+		if ! sed 's|"files"[[:space:]]*:[[:space:]]*\[|&"./mayhem-usb.js",|' "$d/precache.json" > "$d/precache.json.tmp" ||
+			! mv "$d/precache.json.tmp" "$d/precache.json"; then
+			echo "can't write to the card"
+			return 1
+		fi
+		if ! json_field "$d/precache.json" '@.files[*]' | grep -qx './mayhem-usb.js'; then
+			echo "the stand-in for WebUSB could not be added to the site's list"
+			return 1
+		fi
+	fi
+}
+
+# manifest_replace <path>...: those files' lines in the list on the flash, from
+# the files as they are in site/ now (for the stand-in applied to a live copy)
+manifest_replace() {
+	local tmp="$MANIFEST.new.$$" p
+	cp "$MANIFEST" "$tmp" || return 1
+	for p in "$@"; do
+		grep -v "[ *]\./$p\$" "$tmp" > "$tmp.2"
+		mv "$tmp.2" "$tmp"
+		( cd "$SITE" && md5sum "./$p" ) >> "$tmp" || { rm -f "$tmp"; return 1; }
+	done
+	sort -k2 "$tmp" > "$tmp.2" && mv "$tmp.2" "$tmp"
+	if cmp -s "$tmp" "$MANIFEST"; then rm -f "$tmp"; else mv "$tmp" "$MANIFEST"; fi
+}
+
+# standin_current: the live copy has the stand-in the firmware ships, and loads it
+standin_current() {
+	cmp -s "$STANDIN" "$SITE/mayhem-usb.js" &&
+		grep -qF "$TAG" "$SITE/index.html" 2> /dev/null &&
+		json_field "$SITE/precache.json" '@.files[*]' | grep -qx './mayhem-usb.js'
+}
+
+# apply_standin_locked: a newer stand-in (the firmware ships one that is not the
+# copy's) is put in the live copy, without downloading the site again, and the
+# list on the flash is made to match. Only a copy that verifies now (so the card
+# is not open to writing, and nothing is changed or missing), and the link is down
+# while the files are swapped. A copy this can't mend is left to verify, which
+# finds it damaged and has it fetched again.
+apply_standin_locked() {
+	local t="$BASE/standin.$$" p files bytes saved
+	verify_link
+	[ "$VRESULT" = verified ] || return 0
+	standin_current && return 0
+	room || return 0
+	rm -rf "$t"
+	mkdir "$t" || return 0
+	if ! cp "$SITE/index.html" "$SITE/precache.json" "$t/" || ! inject "$t" > "$t/why"; then
+		logger -t pirate-mayhem "the stand-in for WebUSB was not put in the copy: $(cat "$t/why" 2> /dev/null)" 2> /dev/null
+		rm -rf "$t"
+		return 0
+	fi
+	rm -f "$t/why"
+	rm -f "$LINK"
+	for p in mayhem-usb.js precache.json index.html; do
+		mv "$t/$p" "$SITE/$p" || { rm -rf "$t"; verify_link; return 0; }
+	done
+	rm -rf "$t"
+	# The note's counts follow (it is part of the list too)
+	saved=$(note_field saved_at)
+	files=$(cd "$SITE" && find . -type f ! -name "$NOTE" | wc -l)
+	bytes=$(cd "$SITE" && find . -type f ! -name "$NOTE" -exec cat {} \; | wc -c)
+	{
+		echo "saved_at=${saved:-0}"
+		echo "files=$files"
+		echo "bytes=$bytes"
+	} > "$BASE/note.$$" && mv "$BASE/note.$$" "$SITE/$NOTE"
+	manifest_replace mayhem-usb.js precache.json index.html "$NOTE" ||
+		logger -t pirate-mayhem "could not write the list of the copy's files" 2> /dev/null
+	verify_link
+}
+
+# apply_standin: the above, under the lock (not if a run holds it: that run
+# puts the stand-in in whatever it saves), and not at all if nothing is to be done
+apply_standin() {
+	[ -s "$STANDIN" ] && is_mounted && [ -d "$SITE" ] && [ -s "$MANIFEST" ] || return 0
+	standin_current && return 0
+	lock || return 0
+	apply_standin_locked
+	unlock
+}
+
 # The result of the run (set by update_run)
 RESULT=""
 MESSAGE=""
@@ -379,6 +497,18 @@ update_run() {
 		return
 	fi
 
+	# The stand-in for WebUSB goes in (the start page and the list change: their
+	# sums are of the files as they are after this, not as downloaded)
+	card_in || { done_with failed "the microSD card was taken out"; return; }
+	size=$(wc -c < "$NEW/index.html")
+	bad=$(inject "$NEW")
+	[ -z "$bad" ] || { rm -rf "$NEW"; done_with failed "$bad"; return; }
+	grep -vE '[ *]\./(index\.html|mayhem-usb\.js)$' "$SUMS" > "$SUMS.2"
+	mv "$SUMS.2" "$SUMS"
+	( cd "$NEW" && md5sum ./index.html ./mayhem-usb.js ) >> "$SUMS"
+	bytes=$((bytes - size + $(wc -c < "$NEW/index.html") + $(wc -c < "$NEW/mayhem-usb.js")))
+	total=$((total + 1))
+
 	# precache.json counts as a file, and size, of the copy
 	bytes=$((bytes + $(wc -c < "$NEW/precache.json")))
 	{
@@ -456,6 +586,8 @@ cmd_update() {
 
 cmd_check() {
 	local at result now
+	# A newer stand-in for WebUSB goes in the copy there is, whatever the site says
+	apply_standin
 	if [ -r "$LAST" ]; then
 		at=$(json_field "$LAST" '@.at')
 		result=$(json_field "$LAST" '@.result')
@@ -482,6 +614,9 @@ cmd_start() {
 	elif running; then
 		json_add_string error "an update is running already"
 	else
+		# A newer stand-in for WebUSB goes in the copy there is, before the run
+		# (which fetches the site) starts
+		apply_standin
 		# Detached, so the caller is not held for the minutes it may take
 		# shellcheck disable=SC2086
 		# (Without the lock of this script's, or of procd's, which an init script's

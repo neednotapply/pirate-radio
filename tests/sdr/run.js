@@ -7,6 +7,8 @@
    engine.test.js  the engine, in demo mode and against a mock of the bridge
    page.test.js    the page's own reckoning: where a scan finds signals, and
                    what is made of the favourites a browser kept
+   usb.test.js     the stand-in for WebUSB (Mayhem Mobile's copy on the router)
+                   against a mock of the bridge's pass-through
    bench.js        how fast it is (reported; a failure only with --strict, or
                    when it could not keep up with the radio at all)
 

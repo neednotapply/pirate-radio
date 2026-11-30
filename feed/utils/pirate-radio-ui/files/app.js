@@ -6087,8 +6087,11 @@
 
 		var openPanel = panel("Mayhem Mobile");
 		openPanel.appendChild(el("p", { class: "descr", text:
-			"PortaPack Mayhem's receivers, in the browser. The HackRF, PortaPack or RTL-SDR plugs into the phone or computer you " +
-			"open it on, not into this router. It needs Chrome or Edge (WebUSB), and does not run on an iPhone or iPad. " +
+			"PortaPack Mayhem's receivers, in the browser. The radio it uses is the one plugged into this router (a HackRF, " +
+			"or a PortaPack in HackRF mode), not one on the phone or computer you open it on: the router passes the app's USB " +
+			"requests to it. A PortaPack in Mayhem mode is switched to HackRF mode when you tap CONNECT. Receive only; " +
+			"transmitting is refused. One person at a time: while the Listen page or a decoder job has the radio, Mayhem Mobile " +
+			"can't have it (tap CONNECT again once it is free). Made for Chrome; other browsers are untested. " +
 			"The router keeps its own copy, so it works with no internet." }));
 		var openWrap = el("div", { class: "toolbar" }, el("span", { class: "muted", text: "Loading…" }));
 		var openNote = el("p", { class: "descr", hidden: "" });
